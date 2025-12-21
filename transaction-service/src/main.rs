@@ -3,6 +3,7 @@
 //! Initializes logging, loads configuration, connects to database,
 //! sets up the HTTP server with middleware, and handles graceful shutdown.
 
+mod api;
 mod config;
 mod domain;
 mod error;
@@ -174,6 +175,31 @@ fn build_cors_layer(config: &Config) -> CorsLayer {
     }
 }
 
+/// Return current authenticated business info
+/// This endpoint is used to verify API key authentication
+async fn get_current_business(auth: crate::domain::models::AuthenticatedBusiness) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "business_id": auth.business_id,
+        "api_key_id": auth.api_key_id
+    }))
+}
+
+/// Build the API v1 routes (authenticated)
+fn api_v1_routes() -> Router<AppState> {
+    Router::new()
+        // Test endpoint to verify auth works
+        .route("/me", get(get_current_business))
+        // TODO: Task 4 - Add account routes
+        // .route("/accounts", get(list_accounts).post(create_account))
+        // .route("/accounts/:id", get(get_account))
+        // TODO: Task 5 - Add transaction routes
+        // .route("/transactions", post(create_transaction))
+        // .route("/transactions/:id", get(get_transaction))
+        // TODO: Task 6 - Add webhook routes
+        // .route("/webhooks", get(list_webhooks).post(create_webhook))
+        // .route("/webhooks/:id", delete(delete_webhook))
+}
+
 /// Build the application router with all middleware
 fn build_router(state: AppState) -> Router {
     // Build CORS layer
@@ -184,8 +210,8 @@ fn build_router(state: AppState) -> Router {
     Router::new()
         // Health check endpoint (no auth required)
         .route("/health", get(health_check))
-        // API v1 routes (will be added in later tasks)
-        // .nest("/v1", api_routes)
+        // API v1 routes (require authentication via AuthenticatedBusiness extractor)
+        .nest("/v1", api_v1_routes())
         // Add shared state
         .with_state(state)
         // Apply middleware layers (order: bottom layer runs first on request)

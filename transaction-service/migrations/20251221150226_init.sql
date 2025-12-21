@@ -123,11 +123,11 @@ INSERT INTO businesses (id, name, email) VALUES
     ('00000000-0000-0000-0000-000000000001', 'Test Business', 'test@example.com');
 
 -- Create a test API key (hash of 'test_api_key_123')
--- SHA-256 hash: use `echo -n "test_api_key_123" | sha256sum` to generate
+-- SHA-256 hash: use `echo -n "test_api_key_123" | shasum -a 256` to generate
 INSERT INTO api_keys (id, business_id, key_hash, is_active) VALUES 
     ('00000000-0000-0000-0000-000000000002', 
      '00000000-0000-0000-0000-000000000001', 
-     'c775e7b757ede630cd0aa1113bd102661ab38829ca52a6422ab782862f268646',  -- SHA-256 of "test_api_key_123"
+     '3738a9db044b02c2849ff7eb06aa66659462b920e2368335229f25b144343fcf',  -- SHA-256 of "test_api_key_123"
      TRUE);
 
 -- =============================================================================
