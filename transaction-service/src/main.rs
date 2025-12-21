@@ -9,6 +9,7 @@ mod domain;
 mod error;
 mod infra;
 mod logging;
+mod telemetry;
 mod worker;
 
 use axum::{
@@ -43,6 +44,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub redis: Option<redis::aio::ConnectionManager>,
     pub rate_limit_config: RateLimitConfig,
+    pub metrics_handle: Option<Arc<telemetry::MetricsHandle>>,
 }
 
 /// Health check response
@@ -73,123 +75,125 @@ async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-/// Security headers middleware
-async fn security_headers_middleware(request: Request<Body>, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    let headers = response.headers_mut();
-
-    // X-Content-Type-Options: Prevents MIME type sniffing
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-
-    // X-Frame-Options: Prevents clickjacking
-    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-
-    // X-XSS-Protection: Legacy XSS protection (for older browsers)
-    headers.insert(
-        "X-XSS-Protection",
-        HeaderValue::from_static("1; mode=block"),
-    );
-
-    // Referrer-Policy: Controls referrer information
-    headers.insert(
-        "Referrer-Policy",
-        HeaderValue::from_static("strict-origin-when-cross-origin"),
-    );
-
-    // Content-Security-Policy: Basic CSP
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'self'"),
-    );
-
-    response
-}
-
-/// Request timeout middleware
-async fn timeout_middleware(request: Request<Body>, next: Next) -> Result<Response, Response> {
-    match tokio::time::timeout(Duration::from_secs(30), next.run(request)).await {
-        Ok(response) => Ok(response),
-        Err(_) => Err((
-            StatusCode::REQUEST_TIMEOUT,
-            Json(serde_json::json!({
-                "error": {
-                    "code": "REQUEST_TIMEOUT",
-                    "message": "Request timed out",
-                    "retryable": true
-                }
-            })),
-        )
-            .into_response()),
+/// Metrics endpoint handler (Prometheus format)
+async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match &state.metrics_handle {
+        Some(handle) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+            handle.prometheus_handle.render(),
+        ),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "text/plain")],
+            "Metrics not available".to_string(),
+        ),
     }
 }
 
-/// Build the CORS layer with configured origins
-///
-/// NOTE: We allow any headers to avoid blocking legitimate API requests.
-/// The Authorization header is essential for API key auth.
-/// In production, CORS_ALLOWED_ORIGINS should be set to specific domains.
+/// Build CORS layer from configuration
 fn build_cors_layer(config: &Config) -> CorsLayer {
-    use tower_http::cors::Any;
-
     let origins: Vec<HeaderValue> = config
         .cors_allowed_origins
         .iter()
         .filter_map(|origin| origin.parse().ok())
         .collect();
 
-    // Common headers to expose in responses (for rate limiting, request tracking)
-    // TODO: Phase 2 - Add X-RateLimit-* headers when rate limiting is implemented
-    let expose_headers: Vec<header::HeaderName> = vec![
-        header::HeaderName::from_static("x-request-id"),
-        // X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset added in Phase 2
-    ];
+    CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::ACCEPT,
+        ])
+        .max_age(Duration::from_secs(3600))
+}
 
-    if origins.is_empty() {
-        // Development: allow localhost:3000 with permissive headers
-        CorsLayer::new()
-            .allow_origin("http://localhost:3000".parse::<HeaderValue>().unwrap())
-            .allow_methods([
-                Method::GET,
-                Method::POST,
-                Method::PUT,
-                Method::DELETE,
-                Method::PATCH,
-                Method::OPTIONS,
-            ])
-            .allow_headers(Any) // Allow any headers - Authorization, Content-Type, Idempotency-Key, etc.
-            .expose_headers(expose_headers.clone())
-            .max_age(Duration::from_secs(3600))
-    } else {
-        CorsLayer::new()
-            .allow_origin(origins)
-            .allow_methods([
-                Method::GET,
-                Method::POST,
-                Method::PUT,
-                Method::DELETE,
-                Method::PATCH,
-                Method::OPTIONS,
-            ])
-            .allow_headers(Any) // Allow any headers
-            .expose_headers(expose_headers)
-            .max_age(Duration::from_secs(3600))
+/// Security headers middleware
+async fn security_headers_middleware(request: Request<Body>, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        "X-XSS-Protection",
+        HeaderValue::from_static("1; mode=block"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    
+    response
+}
+
+/// Request timeout middleware
+async fn timeout_middleware(request: Request<Body>, next: Next) -> Response {
+    match tokio::time::timeout(Duration::from_secs(30), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            Json(serde_json::json!({
+                "error": {
+                    "code": "REQUEST_TIMEOUT",
+                    "message": "Request took too long to process"
+                }
+            })),
+        )
+            .into_response(),
     }
 }
 
-/// Return current authenticated business info
-/// This endpoint is used to verify API key authentication
-async fn get_current_business(auth: crate::domain::models::AuthenticatedBusiness) -> impl IntoResponse {
+/// Authentication middleware (for state-aware usage)
+async fn auth_middleware_fn(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    crate::api::middleware::auth_middleware(State(state), request, next).await
+}
+
+/// Rate limiting middleware (for state-aware usage)
+async fn rate_limit_middleware_fn(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    crate::api::ratelimit::rate_limit_middleware(State(state), request, next).await
+}
+
+/// Test endpoint to verify authentication
+async fn get_current_business(
+    auth: crate::domain::models::AuthenticatedBusiness,
+) -> impl IntoResponse {
     Json(serde_json::json!({
         "business_id": auth.business_id,
         "api_key_id": auth.api_key_id
     }))
 }
 
-/// Build the API v1 routes (authenticated)
-fn api_v1_routes() -> Router<AppState> {
+/// Build the API v1 routes
+/// 
+/// Routes are organized into groups:
+/// - Public routes: /me (just shows current auth)
+/// - Account routes: /accounts/*
+/// - Transaction routes: /transactions/*
+/// - Webhook routes: /webhooks/*
+fn api_v1_routes(state: AppState) -> Router {
     use axum::routing::{post, delete};
     use crate::api::handlers::{
         create_account, get_account, list_accounts,
@@ -197,23 +201,34 @@ fn api_v1_routes() -> Router<AppState> {
         create_webhook, list_webhooks, delete_webhook,
     };
     
+    // Account routes
+    let account_routes = Router::new()
+        .route("/", get(list_accounts).post(create_account))
+        .route("/{id}", get(get_account))
+        .route("/{account_id}/transactions", get(list_account_transactions));
+
+    // Transaction routes  
+    let transaction_routes = Router::new()
+        .route("/", post(create_transaction))
+        .route("/{id}", get(get_transaction));
+
+    // Webhook routes
+    let webhook_routes = Router::new()
+        .route("/", get(list_webhooks).post(create_webhook))
+        .route("/{id}", delete(delete_webhook));
+
+    // Combine all authenticated routes
     Router::new()
-        // Test endpoint to verify auth works
         .route("/me", get(get_current_business))
-        // Account routes (Task 4)
-        .route("/accounts", get(list_accounts).post(create_account))
-        .route("/accounts/{id}", get(get_account))
-        // Transaction routes (Task 5)
-        .route("/transactions", post(create_transaction))
-        .route("/transactions/{id}", get(get_transaction))
-        .route("/accounts/{account_id}/transactions", get(list_account_transactions))
-        // Webhook routes (Task 6)
-        .route("/webhooks", get(list_webhooks).post(create_webhook))
-        .route("/webhooks/{id}", delete(delete_webhook))
+        .nest("/accounts", account_routes)
+        .nest("/transactions", transaction_routes)
+        .nest("/webhooks", webhook_routes)
         // Apply rate limiting middleware (runs after auth)
-        .route_layer(middleware::from_fn(crate::api::ratelimit::rate_limit_middleware))
-        // Apply auth middleware (runs first)
-        .route_layer(middleware::from_fn(crate::api::middleware::auth_middleware))
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit_middleware_fn))
+        // Apply auth middleware (runs first - layers are applied inside-out)
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware_fn))
+        // Add state to this router
+        .with_state(state)
 }
 
 /// Build the application router with all middleware
@@ -230,12 +245,15 @@ fn build_router(state: AppState) -> Router {
     Router::new()
         // Health check endpoint (no auth required)
         .route("/health", get(health_check))
+        // Prometheus metrics endpoint (no auth required)
+        .route("/metrics", get(metrics_handler))
+        // Add shared state for health/metrics endpoints
+        .with_state(state.clone())
         // OpenAPI documentation endpoints (no auth required)
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
-        // API v1 routes (require authentication via AuthenticatedBusiness extractor)
-        .nest("/v1", api_v1_routes())
-        // Add shared state
-        .with_state(state)
+        // API v1 routes (authentication handled within the router, returns Router<()>)
+        // Nested under /v1 prefix
+        .nest("/v1", api_v1_routes(state))
         // Apply middleware layers (order: bottom layer runs first on request)
         // 1. Request body size limit
         .layer(RequestBodyLimitLayer::new(1024 * 1024)) // 1MB
@@ -267,7 +285,7 @@ async fn shutdown_signal() {
     #[cfg(unix)]
     let terminate = async {
         signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("Failed to install SIGTERM handler")
+            .expect("Failed to install signal handler")
             .recv()
             .await;
     };
@@ -277,10 +295,10 @@ async fn shutdown_signal() {
 
     tokio::select! {
         _ = ctrl_c => {
-            info!("Received Ctrl+C, initiating graceful shutdown...");
+            info!("Received Ctrl+C, shutting down gracefully...");
         }
         _ = terminate => {
-            info!("Received SIGTERM, initiating graceful shutdown...");
+            info!("Received SIGTERM, shutting down gracefully...");
         }
     }
 }
@@ -313,6 +331,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         error!(error = %e, "Failed to run database migrations");
         e
     })?;
+
     // Connect to Redis (optional for development)
     let redis = match crate::infra::redis::create_redis_pool(&config.redis_url).await {
         Ok(conn) => {
@@ -331,12 +350,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         window_seconds: 60,
     };
 
+    // Initialize Prometheus metrics
+    let metrics_handle = Some(Arc::new(telemetry::init_metrics()));
+
     // Create application state
     let state = AppState {
         pool: pool.clone(),
         config: Arc::new(config.clone()),
         redis,
         rate_limit_config,
+        metrics_handle,
     };
 
     // Build the router with middleware
@@ -356,23 +379,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn webhook worker
     let worker_pool = pool.clone();
     let worker_handle = tokio::spawn(async move {
-        worker::start_webhook_worker(worker_pool, worker_shutdown_clone).await;
+        crate::worker::webhook::start_webhook_worker(worker_pool, worker_shutdown_clone).await;
     });
-    info!("Webhook worker spawned");
 
-    // Start the server with graceful shutdown
+    // Run server with graceful shutdown
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            // Signal worker to stop
+            worker_shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
         .await?;
 
-    // Signal worker to stop
-    worker_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    info!("Waiting for webhook worker to stop...");
-    let _ = worker_handle.await;
-
-    // Close database pool gracefully
-    info!("Closing database connections...");
-    pool.close().await;
+    // Wait for worker to finish
+    let _ = tokio::time::timeout(Duration::from_secs(5), worker_handle).await;
 
     info!("Server shutdown complete");
     Ok(())

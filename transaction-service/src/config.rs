@@ -36,6 +36,12 @@ pub struct Config {
     pub db_statement_timeout: Duration,
     /// CORS allowed origins (comma-separated)
     pub cors_allowed_origins: Vec<String>,
+    /// OpenTelemetry OTLP endpoint (optional)
+    pub otel_exporter_otlp_endpoint: Option<String>,
+    /// Enable OpenTelemetry tracing
+    pub otel_enabled: bool,
+    /// Service name for telemetry
+    pub service_name: String,
 }
 
 impl Config {
@@ -113,6 +119,15 @@ impl Config {
             .filter(|s| !s.is_empty())
             .collect();
 
+        // OpenTelemetry config
+        let otel_exporter_otlp_endpoint = env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
+        let otel_enabled = env::var("OTEL_ENABLED")
+            .unwrap_or_else(|_| "false".to_string())
+            .parse::<bool>()
+            .unwrap_or(false);
+        let service_name = env::var("OTEL_SERVICE_NAME")
+            .unwrap_or_else(|_| "transaction-service".to_string());
+
         Ok(Config {
             database_url,
             redis_url,
@@ -128,6 +143,9 @@ impl Config {
             db_idle_timeout: Duration::from_secs(db_idle_timeout_secs),
             db_statement_timeout: Duration::from_secs(db_statement_timeout_secs),
             cors_allowed_origins,
+            otel_exporter_otlp_endpoint,
+            otel_enabled,
+            service_name,
         })
     }
 }
