@@ -3,3 +3,4 @@
 //! Contains database connections, external service clients, and repository implementations.
 
 pub mod db;
+pub mod repositories;

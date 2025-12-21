@@ -186,22 +186,29 @@ async fn get_current_business(auth: crate::domain::models::AuthenticatedBusiness
 
 /// Build the API v1 routes (authenticated)
 fn api_v1_routes() -> Router<AppState> {
+    use axum::routing::post;
+    use crate::api::handlers::{create_account, get_account, list_accounts};
+    
     Router::new()
         // Test endpoint to verify auth works
         .route("/me", get(get_current_business))
-        // TODO: Task 4 - Add account routes
-        // .route("/accounts", get(list_accounts).post(create_account))
-        // .route("/accounts/:id", get(get_account))
+        // Account routes (Task 4)
+        .route("/accounts", get(list_accounts).post(create_account))
+        .route("/accounts/{id}", get(get_account))
         // TODO: Task 5 - Add transaction routes
         // .route("/transactions", post(create_transaction))
-        // .route("/transactions/:id", get(get_transaction))
+        // .route("/transactions/{id}", get(get_transaction))
         // TODO: Task 6 - Add webhook routes
         // .route("/webhooks", get(list_webhooks).post(create_webhook))
-        // .route("/webhooks/:id", delete(delete_webhook))
+        // .route("/webhooks/{id}", delete(delete_webhook))
 }
 
 /// Build the application router with all middleware
 fn build_router(state: AppState) -> Router {
+    use crate::api::openapi::ApiDoc;
+    use utoipa::OpenApi;
+    use utoipa_swagger_ui::SwaggerUi;
+
     // Build CORS layer
     let cors = build_cors_layer(&state.config);
 
@@ -210,6 +217,8 @@ fn build_router(state: AppState) -> Router {
     Router::new()
         // Health check endpoint (no auth required)
         .route("/health", get(health_check))
+        // OpenAPI documentation endpoints (no auth required)
+        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
         // API v1 routes (require authentication via AuthenticatedBusiness extractor)
         .nest("/v1", api_v1_routes())
         // Add shared state

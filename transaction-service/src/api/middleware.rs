@@ -60,15 +60,8 @@ impl AuthError {
         }
     }
 
-    fn inactive_api_key() -> Self {
-        Self {
-            error: AuthErrorBody {
-                code: "INACTIVE_API_KEY",
-                message: "API key is inactive",
-                retryable: false,
-            },
-        }
-    }
+    // NOTE: inactive_api_key() not needed - we filter by is_active in SQL query
+    // to use partial index efficiently. Invalid/inactive keys both return invalid_api_key().
 }
 
 /// Authenticated business extractor
@@ -147,13 +140,13 @@ fn hash_api_key(key: &str) -> String {
 async fn validate_api_key(pool: &PgPool, api_key: &str) -> Result<AuthenticatedBusiness, Response> {
     let key_hash = hash_api_key(api_key);
 
-    // Query the database for the API key
-    // NOTE: We only select active keys using the partial index for efficiency
+    // Query for active API keys only - uses partial index idx_api_keys_key_hash
+    // which only indexes rows WHERE is_active = TRUE
     let result = sqlx::query_as::<_, ApiKeyRow>(
         r#"
-        SELECT ak.id, ak.business_id, ak.is_active
+        SELECT ak.id, ak.business_id
         FROM api_keys ak
-        WHERE ak.key_hash = $1
+        WHERE ak.key_hash = $1 AND ak.is_active = TRUE
         "#,
     )
     .bind(&key_hash)
@@ -162,11 +155,6 @@ async fn validate_api_key(pool: &PgPool, api_key: &str) -> Result<AuthenticatedB
 
     match result {
         Ok(Some(row)) => {
-            if !row.is_active {
-                warn!(api_key_id = %row.id, "Attempted use of inactive API key");
-                return Err((StatusCode::UNAUTHORIZED, Json(AuthError::inactive_api_key())).into_response());
-            }
-
             debug!(
                 api_key_id = %row.id,
                 business_id = %row.business_id,
@@ -179,8 +167,8 @@ async fn validate_api_key(pool: &PgPool, api_key: &str) -> Result<AuthenticatedB
             })
         }
         Ok(None) => {
-            // Key not found - don't reveal whether key exists or not
-            warn!(key_hash_prefix = %&key_hash[..8], "API key not found");
+            // Key not found or inactive - don't reveal which
+            warn!(key_hash_prefix = %&key_hash[..8], "API key not found or inactive");
             Err((StatusCode::UNAUTHORIZED, Json(AuthError::invalid_api_key())).into_response())
         }
         Err(e) => {
@@ -207,7 +195,6 @@ async fn validate_api_key(pool: &PgPool, api_key: &str) -> Result<AuthenticatedB
 struct ApiKeyRow {
     id: Uuid,
     business_id: Uuid,
-    is_active: bool,
 }
 
 #[cfg(test)]
