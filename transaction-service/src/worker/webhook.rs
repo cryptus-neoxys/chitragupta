@@ -11,7 +11,7 @@ use sqlx::PgPool;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::time::{interval, Duration as TokioDuration};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, instrument};
 
 use crate::domain::models::{WebhookEndpoint, WebhookEvent, WebhookEventStatus};
 use crate::infra::repositories;
@@ -55,6 +55,7 @@ impl Default for WebhookWorkerConfig {
 ///
 /// This function spawns a background task that continuously polls for pending
 /// webhook events and attempts to deliver them. Returns a shutdown handle.
+#[instrument(name = "webhook_worker", skip_all)]
 pub async fn start_webhook_worker(
     pool: PgPool,
     shutdown: Arc<AtomicBool>,
@@ -90,6 +91,7 @@ pub async fn start_webhook_worker(
 }
 
 /// Poll for pending events and attempt delivery
+#[instrument(name = "webhook_poll", skip_all, fields(batch_size = batch_size))]
 async fn poll_and_deliver(
     pool: &PgPool,
     client: &Client,
@@ -219,6 +221,16 @@ async fn poll_and_deliver(
 }
 
 /// Deliver a webhook event to an endpoint
+#[instrument(
+    name = "webhook_delivery",
+    skip(client, endpoint, event),
+    fields(
+        event_id = %event.id,
+        endpoint_id = %endpoint.id,
+        event_type = %event.event_type,
+        attempt = event.attempt_count + 1
+    )
+)]
 async fn deliver_webhook(
     client: &Client,
     endpoint: &WebhookEndpoint,

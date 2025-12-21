@@ -311,12 +311,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         e
     })?;
 
-    // Initialize logging
-    logging::init_logging(&config.log_level);
+    // Initialize logging with optional OpenTelemetry
+    let otel_provider = if config.otel_enabled {
+        telemetry::init_logging_with_otel(&config)
+    } else {
+        logging::init_logging(&config.log_level);
+        None
+    };
 
     info!(
         api_port = config.api_port,
         log_level = %config.log_level,
+        otel_enabled = config.otel_enabled,
         "Starting Transaction Service"
     );
 
@@ -393,6 +399,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Wait for worker to finish
     let _ = tokio::time::timeout(Duration::from_secs(5), worker_handle).await;
+
+    // Shutdown OpenTelemetry if enabled
+    telemetry::shutdown_otel(otel_provider);
 
     info!("Server shutdown complete");
     Ok(())

@@ -1,0 +1,135 @@
+# Transaction Service - Docker Compose with OTEL
+# 
+# Includes:
+# - PostgreSQL database
+# - Redis for rate limiting
+# - OpenTelemetry Collector
+# - Jaeger for distributed tracing
+# - Prometheus for metrics
+# - Grafana for visualization
+
+services:
+  # Core Infrastructure
+  
+  postgres:
+    image: postgres:16-alpine
+    container_name: txn-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: transactions
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: txn-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Transaction Service
+
+  transaction-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: txn-service
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/transactions
+      REDIS_URL: redis://redis:6379
+      API_PORT: "8080"
+      LOG_LEVEL: INFO
+      ALLOW_HTTP_WEBHOOKS: "true"
+      RATE_LIMIT_PER_MINUTE: "100"
+      # OpenTelemetry Configuration
+      OTEL_ENABLED: "true"
+      OTEL_SERVICE_NAME: transaction-service
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # Observability Stack
+
+  # OpenTelemetry Collector - receives traces and forwards to backends
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.91.0
+    container_name: txn-otel-collector
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otel-collector-config.yaml:ro
+    ports:
+      - "4317:4317"     # OTLP gRPC
+      - "4318:4318"     # OTLP HTTP
+      - "8889:8889"     # Prometheus metrics exporter
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.52
+    container_name: txn-jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"   # Jaeger UI
+      - "14250:14250"   # Jaeger gRPC
+
+  prometheus:
+    image: prom/prometheus:v2.48.0
+    container_name: txn-prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.enable-lifecycle'
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      - transaction-service
+      - otel-collector
+
+  grafana:
+    image: grafana/grafana:10.2.2
+    container_name: txn-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - jaeger
+
+volumes:
+  postgres_data:
+  prometheus_data:
+  grafana_data:

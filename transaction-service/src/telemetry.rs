@@ -152,7 +152,6 @@ pub fn init_metrics() -> MetricsHandle {
 }
 
 /// Record HTTP request metrics
-#[allow(dead_code)]
 pub fn record_http_request(method: &str, path: &str, status: u16, duration_secs: f64) {
     let labels = [
         ("method", method.to_string()),
@@ -165,7 +164,6 @@ pub fn record_http_request(method: &str, path: &str, status: u16, duration_secs:
 }
 
 /// Record webhook delivery metrics
-#[allow(dead_code)]
 pub fn record_webhook_delivery(status: &str, endpoint_id: &str, duration_secs: f64) {
     let labels = [
         ("status", status.to_string()),
@@ -177,33 +175,21 @@ pub fn record_webhook_delivery(status: &str, endpoint_id: &str, duration_secs: f
 }
 
 /// Record rate limit exceeded event
-#[allow(dead_code)]
 pub fn record_rate_limit_exceeded(api_key_id: &str) {
     let labels = [("api_key_id", api_key_id.to_string())];
     counter!("rate_limit_exceeded_total", &labels).increment(1);
 }
 
 /// Update active connections gauge
-#[allow(dead_code)]
 pub fn set_active_connections(count: f64) {
     gauge!("active_connections").set(count);
 }
 
 /// Shutdown OpenTelemetry tracer provider
-#[allow(dead_code)]
 pub fn shutdown_otel(provider: Option<TracerProvider>) {
     if let Some(provider) = provider {
         if let Err(e) = provider.shutdown() {
             tracing::warn!(error = ?e, "Error shutting down OpenTelemetry provider");
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn test_metrics_descriptions() {
-        // Metrics should be describable without panicking
-        // (actual init requires a recorder which we skip in unit tests)
     }
 }
