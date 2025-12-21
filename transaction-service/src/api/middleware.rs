@@ -4,8 +4,10 @@
 //! the authenticated business context to handlers.
 
 use axum::{
-    extract::FromRequestParts,
-    http::{header, request::Parts, StatusCode},
+    body::Body,
+    extract::{FromRequestParts, State},
+    http::{header, request::Parts, Request, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
@@ -190,6 +192,50 @@ async fn validate_api_key(pool: &PgPool, api_key: &str) -> Result<AuthenticatedB
     }
 }
 
+/// Authentication middleware layer
+///
+/// This middleware validates the API key and stores the AuthenticatedBusiness
+/// in request extensions so downstream middleware (like rate limiting) can access it.
+pub async fn auth_middleware(
+    State(state): State<crate::AppState>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    // Extract Authorization header
+    let auth_header = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+
+    let auth_header = match auth_header {
+        Some(h) => h,
+        None => {
+            debug!("Request missing Authorization header");
+            return (StatusCode::UNAUTHORIZED, Json(AuthError::missing_api_key())).into_response();
+        }
+    };
+
+    // Parse "Bearer <key>" format
+    let api_key = match extract_bearer_token(auth_header) {
+        Some(key) => key,
+        None => {
+            debug!("Invalid Authorization header format");
+            return (StatusCode::UNAUTHORIZED, Json(AuthError::invalid_format())).into_response();
+        }
+    };
+
+    // Validate the API key against the database
+    let auth = match validate_api_key(&state.pool, api_key).await {  
+        Ok(auth) => auth,
+        Err(rejection) => return rejection,
+    };
+
+    // Store authenticated business in request extensions for downstream middleware
+    request.extensions_mut().insert(auth.clone());
+
+    next.run(request).await
+}
+
 /// Row type for API key query
 #[derive(Debug, sqlx::FromRow)]
 struct ApiKeyRow {
@@ -203,6 +249,7 @@ mod tests {
 
     #[test]
     fn test_extract_bearer_token() {
+
         // Valid cases
         assert_eq!(extract_bearer_token("Bearer abc123"), Some("abc123"));
         assert_eq!(extract_bearer_token("bearer ABC123"), Some("ABC123"));

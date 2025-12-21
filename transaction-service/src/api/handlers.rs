@@ -4,9 +4,10 @@
 //! Each handler should be annotated with #[utoipa::path] for OpenAPI docs.
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
-    http::StatusCode,
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use tracing::{debug, info, warn};
@@ -19,6 +20,7 @@ use crate::{
         CreateWebhookRequest, WebhookEndpointResponse,
         PaginatedResponse, PaginationParams, TransactionResponse, TransactionType,
     },
+    api::idempotency::{self, IdempotencyCheck},
     domain::models::AuthenticatedBusiness,
     domain::services::transaction::TransactionService,
     error::{AppError, AppResult},
@@ -224,17 +226,62 @@ pub async fn list_accounts(
 pub async fn create_transaction(
     auth: AuthenticatedBusiness,
     State(state): State<AppState>,
-    Json(req): Json<CreateTransactionRequest>,
-) -> AppResult<impl IntoResponse> {
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    // Check for idempotency key
+    let idempotency_key = idempotency::extract_idempotency_key(&headers);
+    let idempotency_ctx = if let Some(key) = idempotency_key {
+        let request_hash = idempotency::hash_body(&body);
+        
+        match idempotency::check_idempotency(&state.pool, auth.business_id, &key, &request_hash).await {
+            Ok(IdempotencyCheck::Proceed(ctx)) => Some(ctx),
+            Ok(IdempotencyCheck::CachedResponse(response)) => {
+                debug!(idempotency_key = %key, "Returning cached idempotent response");
+                return Ok(response);
+            }
+            Ok(IdempotencyCheck::InProgress) => {
+                return Err(idempotency::conflict_response());
+            }
+            Ok(IdempotencyCheck::HashMismatch) => {
+                return Err(idempotency::hash_mismatch_response());
+            }
+            Err(e) => {
+                warn!(error = %e, "Database error during idempotency check");
+                // Proceed without idempotency on DB error
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Parse request body
+    let req: CreateTransactionRequest = serde_json::from_slice(&body).map_err(|e| {
+        (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": {
+                "code": "INVALID_REQUEST",
+                "message": format!("Invalid JSON: {}", e),
+                "retryable": false
+            }
+        }))).into_response()
+    })?;
+
     // Validate business rules
-    req.validate_business_rules().map_err(|msg| {
+    if let Err(msg) = req.validate_business_rules() {
         warn!(
             business_id = %auth.business_id,
             error = %msg,
             "Transaction validation failed"
         );
-        AppError::Validation(msg)
-    })?;
+        return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": msg,
+                "retryable": false
+            }
+        }))).into_response());
+    }
 
     info!(
         business_id = %auth.business_id,
@@ -246,7 +293,7 @@ pub async fn create_transaction(
     );
 
     // Dispatch to service based on transaction type
-    let transaction = match req.transaction_type {
+    let transaction_result = match req.transaction_type {
         TransactionType::Credit => {
             TransactionService::execute_credit(
                 &state.pool,
@@ -255,7 +302,7 @@ pub async fn create_transaction(
                 req.amount,
                 req.reference_id,
             )
-            .await?
+            .await
         }
         TransactionType::Debit => {
             TransactionService::execute_debit(
@@ -265,7 +312,7 @@ pub async fn create_transaction(
                 req.amount,
                 req.reference_id,
             )
-            .await?
+            .await
         }
         TransactionType::Transfer => {
             TransactionService::execute_transfer(
@@ -276,11 +323,26 @@ pub async fn create_transaction(
                 req.amount,
                 req.reference_id,
             )
-            .await?
+            .await
         }
     };
 
-    Ok((StatusCode::CREATED, Json(TransactionResponse::from(transaction))))
+    let transaction = transaction_result.map_err(|e| e.into_response())?;
+    let response_body = serde_json::to_value(&TransactionResponse::from(transaction)).unwrap();
+
+    // Complete idempotency if we have a context
+    if let Some(ctx) = idempotency_ctx {
+        if let Err(e) = idempotency::complete_idempotency(
+            &state.pool,
+            &ctx,
+            StatusCode::CREATED.as_u16(),
+            response_body.clone(),
+        ).await {
+            warn!(error = %e, "Failed to complete idempotency key");
+        }
+    }
+
+    Ok((StatusCode::CREATED, Json(response_body)).into_response())
 }
 
 /// Get a transaction by ID

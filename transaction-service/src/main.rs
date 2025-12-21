@@ -30,16 +30,19 @@ use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
 };
-use tracing::{error, info, Level};
+use tracing::{error, info, warn, Level};
 
 use crate::config::Config;
 use crate::infra::db;
+use crate::api::ratelimit::RateLimitConfig;
 
 /// Application state shared across handlers
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
     pub config: Arc<Config>,
+    pub redis: Option<redis::aio::ConnectionManager>,
+    pub rate_limit_config: RateLimitConfig,
 }
 
 /// Health check response
@@ -207,6 +210,10 @@ fn api_v1_routes() -> Router<AppState> {
         // Webhook routes (Task 6)
         .route("/webhooks", get(list_webhooks).post(create_webhook))
         .route("/webhooks/{id}", delete(delete_webhook))
+        // Apply rate limiting middleware (runs after auth)
+        .route_layer(middleware::from_fn(crate::api::ratelimit::rate_limit_middleware))
+        // Apply auth middleware (runs first)
+        .route_layer(middleware::from_fn(crate::api::middleware::auth_middleware))
 }
 
 /// Build the application router with all middleware
@@ -306,11 +313,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         error!(error = %e, "Failed to run database migrations");
         e
     })?;
+    // Connect to Redis (optional for development)
+    let redis = match crate::infra::redis::create_redis_pool(&config.redis_url).await {
+        Ok(conn) => {
+            info!("Redis connection established");
+            Some(conn)
+        }
+        Err(e) => {
+            warn!(error = %e, "Redis connection failed - rate limiting will be disabled");
+            None
+        }
+    };
+
+    // Create rate limit config from app config
+    let rate_limit_config = RateLimitConfig {
+        limit: config.rate_limit_per_minute,
+        window_seconds: 60,
+    };
 
     // Create application state
     let state = AppState {
         pool: pool.clone(),
         config: Arc::new(config.clone()),
+        redis,
+        rate_limit_config,
     };
 
     // Build the router with middleware
