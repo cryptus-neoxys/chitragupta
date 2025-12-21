@@ -15,7 +15,7 @@ use redis::aio::ConnectionManager;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::{domain::models::AuthenticatedBusiness, AppState};
+use crate::{domain::models::AuthenticatedBusiness, telemetry, AppState};
 
 /// Rate limiting headers
 pub static X_RATELIMIT_LIMIT: HeaderName = HeaderName::from_static("x-ratelimit-limit");
@@ -209,6 +209,8 @@ pub async fn rate_limit_middleware(
                 limit = %result.limit,
                 "Rate limit exceeded"
             );
+            // Record metric
+            telemetry::record_rate_limit_exceeded(&auth.api_key_id.to_string());
             rate_limit_exceeded_response(&result)
         }
         Err(e) => {

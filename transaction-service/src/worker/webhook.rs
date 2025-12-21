@@ -15,6 +15,7 @@ use tracing::{debug, error, info, warn, instrument};
 
 use crate::domain::models::{WebhookEndpoint, WebhookEvent, WebhookEventStatus};
 use crate::infra::repositories;
+use crate::telemetry;
 
 /// Maximum number of delivery attempts before marking as failed
 const MAX_ATTEMPTS: i32 = 3;
@@ -146,17 +147,22 @@ async fn poll_and_deliver(
             }
         };
 
-        // Attempt delivery
+        // Attempt delivery with timing
+        let start = std::time::Instant::now();
         let result = deliver_webhook(client, &endpoint, &event).await;
+        let duration_secs = start.elapsed().as_secs_f64();
         let new_attempt = event.attempt_count + 1;
 
         match result {
             Ok(()) => {
+                // Record successful delivery metric
+                telemetry::record_webhook_delivery("success", &endpoint.id.to_string(), duration_secs);
                 info!(
                     event_id = %event.id,
                     endpoint_id = %endpoint.id,
                     url = %endpoint.url,
                     attempt = new_attempt,
+                    duration_ms = duration_secs * 1000.0,
                     "Webhook delivered successfully"
                 );
                 repositories::update_webhook_event_status(
@@ -169,6 +175,8 @@ async fn poll_and_deliver(
                 .await?;
             }
             Err(e) => {
+                // Record failed delivery metric
+                telemetry::record_webhook_delivery("failure", &endpoint.id.to_string(), duration_secs);
                 let error_msg = format!("{}", e);
                 warn!(
                     event_id = %event.id,
@@ -176,6 +184,7 @@ async fn poll_and_deliver(
                     url = %endpoint.url,
                     attempt = new_attempt,
                     max_attempts = MAX_ATTEMPTS,
+                    duration_ms = duration_secs * 1000.0,
                     error = %error_msg,
                     "Webhook delivery failed"
                 );
