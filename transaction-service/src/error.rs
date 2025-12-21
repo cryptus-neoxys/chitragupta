@@ -12,6 +12,7 @@ use tracing::error;
 use uuid::Uuid;
 
 /// Application error enum with HTTP response mappings
+#[allow(dead_code)]
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
     // Authentication errors

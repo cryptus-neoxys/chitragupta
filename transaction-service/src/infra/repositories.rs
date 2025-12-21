@@ -75,11 +75,9 @@ pub async fn list_accounts(
     limit: u32,
     cursor: Option<Uuid>,
 ) -> Result<(Vec<Account>, Option<Uuid>), sqlx::Error> {
-    // Fetch one extra to determine if there are more pages
     let fetch_limit = (limit + 1) as i64;
     
     let accounts = if let Some(cursor_id) = cursor {
-        // Keyset pagination: get accounts created after the cursor
         // NOTE: Using created_at + id for stable ordering
         sqlx::query_as::<_, Account>(
             r#"
@@ -99,7 +97,6 @@ pub async fn list_accounts(
         .fetch_all(pool)
         .await?
     } else {
-        // First page
         sqlx::query_as::<_, Account>(
             r#"
             SELECT id, business_id, name, balance, currency, created_at, updated_at
@@ -115,14 +112,12 @@ pub async fn list_accounts(
         .await?
     };
     
-    // Check if there are more results
     let has_more = accounts.len() > limit as usize;
     let mut accounts = accounts;
     if has_more {
-        accounts.pop(); // Remove the extra item
+        accounts.pop();
     }
     
-    // The next cursor is the ID of the last item
     let next_cursor = if has_more {
         accounts.last().map(|a| a.id)
     } else {
@@ -364,41 +359,62 @@ pub async fn create_webhook(
     .await
 }
 
-/// List webhook endpoints for a business
+/// List webhook endpoints for a business with cursor-based pagination
 pub async fn list_webhooks(
     pool: &PgPool,
     business_id: Uuid,
-) -> Result<Vec<WebhookEndpoint>, sqlx::Error> {
-    sqlx::query_as::<_, WebhookEndpoint>(
-        r#"
-        SELECT id, business_id, url, secret, is_active, created_at
-        FROM webhook_endpoints
-        WHERE business_id = $1
-        ORDER BY created_at DESC
-        "#,
-    )
-    .bind(business_id)
-    .fetch_all(pool)
-    .await
-}
-
-/// Get a webhook endpoint by ID with ownership check
-pub async fn get_webhook_by_id(
-    pool: &PgPool,
-    webhook_id: Uuid,
-    business_id: Uuid,
-) -> Result<Option<WebhookEndpoint>, sqlx::Error> {
-    sqlx::query_as::<_, WebhookEndpoint>(
-        r#"
-        SELECT id, business_id, url, secret, is_active, created_at
-        FROM webhook_endpoints
-        WHERE id = $1 AND business_id = $2
-        "#,
-    )
-    .bind(webhook_id)
-    .bind(business_id)
-    .fetch_optional(pool)
-    .await
+    limit: u32,
+    cursor: Option<Uuid>,
+) -> Result<(Vec<WebhookEndpoint>, Option<Uuid>), sqlx::Error> {
+    let fetch_limit = (limit + 1) as i64;
+    
+    let webhooks = if let Some(cursor_id) = cursor {
+        sqlx::query_as::<_, WebhookEndpoint>(
+            r#"
+            SELECT w.id, w.business_id, w.url, w.secret, w.is_active, w.created_at
+            FROM webhook_endpoints w
+            WHERE w.business_id = $1 
+              AND (w.created_at, w.id) < (
+                  SELECT created_at, id FROM webhook_endpoints WHERE id = $2
+              )
+            ORDER BY w.created_at DESC, w.id DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(business_id)
+        .bind(cursor_id)
+        .bind(fetch_limit)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, WebhookEndpoint>(
+            r#"
+            SELECT id, business_id, url, secret, is_active, created_at
+            FROM webhook_endpoints
+            WHERE business_id = $1
+            ORDER BY created_at DESC, id DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(business_id)
+        .bind(fetch_limit)
+        .fetch_all(pool)
+        .await?
+    };
+    
+    let has_more = webhooks.len() > limit as usize;
+    let mut webhooks = webhooks;
+    if has_more {
+        webhooks.pop();
+    }
+    
+    let next_cursor = if has_more {
+        webhooks.last().map(|w| w.id)
+    } else {
+        None
+    };
+    
+    Ok((webhooks, next_cursor))
 }
 
 /// Delete a webhook endpoint with ownership check

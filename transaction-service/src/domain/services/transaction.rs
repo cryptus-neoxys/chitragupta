@@ -43,7 +43,6 @@ impl TransactionService {
             AppError::Database(e)
         })?;
 
-        // Credit the account atomically
         let account = repositories::credit_account(
             &mut tx,
             destination_account_id,
@@ -68,7 +67,6 @@ impl TransactionService {
             AppError::NotFound(format!("Account {}", destination_account_id))
         })?;
 
-        // Create the transaction record
         let transaction = repositories::insert_transaction(
             &mut tx,
             business_id,
@@ -97,7 +95,6 @@ impl TransactionService {
             "Credit transaction completed successfully"
         );
 
-        // Enqueue webhook events (best-effort, non-blocking)
         webhook::enqueue_transaction_event(pool, &transaction).await;
 
         Ok(transaction)
@@ -126,7 +123,6 @@ impl TransactionService {
             AppError::Database(e)
         })?;
 
-        // First, check if account exists and get current balance
         let account = repositories::get_account_for_update(&mut tx, source_account_id, business_id)
             .await
             .map_err(|e| {
@@ -146,7 +142,6 @@ impl TransactionService {
                 AppError::NotFound(format!("Account {}", source_account_id))
             })?;
 
-        // Check sufficient funds
         if account.balance < amount {
             warn!(
                 source_account_id = %source_account_id,
@@ -157,7 +152,6 @@ impl TransactionService {
             return Err(AppError::InsufficientFunds);
         }
 
-        // Debit the account atomically
         let updated_account = repositories::debit_account(
             &mut tx,
             source_account_id,
@@ -166,7 +160,6 @@ impl TransactionService {
         )
         .await
         .map_err(|e| {
-            // Check if this is a constraint violation (balance went negative)
             if let sqlx::Error::Database(ref db_err) = e {
                 if db_err.constraint().is_some() {
                     warn!(
@@ -184,7 +177,6 @@ impl TransactionService {
             AppError::Internal("Account not found during debit".to_string())
         })?;
 
-        // Create the transaction record
         let transaction = repositories::insert_transaction(
             &mut tx,
             business_id,
@@ -213,7 +205,6 @@ impl TransactionService {
             "Debit transaction completed successfully"
         );
 
-        // Enqueue webhook events (best-effort, non-blocking)
         webhook::enqueue_transaction_event(pool, &transaction).await;
 
         Ok(transaction)
@@ -252,7 +243,6 @@ impl TransactionService {
             (destination_account_id, source_account_id)
         };
 
-        // Lock first account
         let first_account = repositories::get_account_for_update(&mut tx, first_id, business_id)
             .await
             .map_err(|e| {
@@ -264,7 +254,6 @@ impl TransactionService {
                 AppError::NotFound(format!("Account {}", first_id))
             })?;
 
-        // Lock second account
         let second_account = repositories::get_account_for_update(&mut tx, second_id, business_id)
             .await
             .map_err(|e| {
@@ -276,14 +265,12 @@ impl TransactionService {
                 AppError::NotFound(format!("Account {}", second_id))
             })?;
 
-        // Identify source and destination after locking
         let source_account = if first_account.id == source_account_id {
             &first_account
         } else {
             &second_account
         };
 
-        // Check sufficient funds
         if source_account.balance < amount {
             warn!(
                 source_account_id = %source_account_id,
@@ -294,7 +281,6 @@ impl TransactionService {
             return Err(AppError::InsufficientFunds);
         }
 
-        // Debit source
         repositories::debit_account(&mut tx, source_account_id, business_id, amount)
             .await
             .map_err(|e| {
@@ -307,7 +293,6 @@ impl TransactionService {
                 AppError::Database(e)
             })?;
 
-        // Credit destination
         repositories::credit_account(&mut tx, destination_account_id, business_id, amount)
             .await
             .map_err(|e| {
@@ -315,7 +300,6 @@ impl TransactionService {
                 AppError::Database(e)
             })?;
 
-        // Create the transaction record
         let transaction = repositories::insert_transaction(
             &mut tx,
             business_id,
@@ -344,7 +328,6 @@ impl TransactionService {
             "Transfer transaction completed successfully"
         );
 
-        // Enqueue webhook events (best-effort, non-blocking)
         webhook::enqueue_transaction_event(pool, &transaction).await;
 
         Ok(transaction)

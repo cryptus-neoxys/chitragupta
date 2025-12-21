@@ -9,35 +9,6 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 // =============================================================================
-// Business
-// =============================================================================
-
-/// Business entity - represents a tenant in the system
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct Business {
-    pub id: Uuid,
-    pub name: String,
-    pub email: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-// =============================================================================
-// API Key
-// =============================================================================
-
-/// API Key entity - used for authentication
-#[derive(Debug, Clone, FromRow, Serialize)]
-pub struct ApiKey {
-    pub id: Uuid,
-    pub business_id: Uuid,
-    #[serde(skip_serializing)] // Never expose the hash
-    pub key_hash: String,
-    pub is_active: bool,
-    pub created_at: DateTime<Utc>,
-}
-
-// =============================================================================
 // Account
 // =============================================================================
 
@@ -57,7 +28,8 @@ pub struct Account {
 // Transaction
 // =============================================================================
 
-/// Transaction type enum
+/// Transaction type enum (used via From impl from api::dtos::TransactionType)
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
 #[sqlx(type_name = "VARCHAR", rename_all = "SCREAMING_SNAKE_CASE")]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

@@ -523,8 +523,12 @@ pub async fn create_webhook(
     get,
     path = "/v1/webhooks",
     tag = "webhooks",
+    params(
+        ("limit" = Option<u32>, Query, description = "Maximum number of items to return (1-100, default 20)"),
+        ("cursor" = Option<String>, Query, description = "Cursor for pagination")
+    ),
     responses(
-        (status = 200, description = "List of webhook endpoints", body = Vec<crate::api::dtos::WebhookEndpointResponse>),
+        (status = 200, description = "List of webhook endpoints", body = inline(PaginatedResponse<crate::api::dtos::WebhookEndpointResponse>)),
         (status = 401, description = "Missing or invalid API key", body = crate::api::openapi::ApiError),
     ),
     security(("api_key" = []))
@@ -532,13 +536,19 @@ pub async fn create_webhook(
 pub async fn list_webhooks(
     auth: AuthenticatedBusiness,
     State(state): State<AppState>,
+    Query(params): Query<PaginationParams>,
 ) -> AppResult<impl IntoResponse> {
+    let cursor = params.cursor.as_ref().and_then(|c| Uuid::parse_str(c).ok());
+    let limit = params.effective_limit();
+
     debug!(
         business_id = %auth.business_id,
+        limit = limit,
+        cursor = ?cursor,
         "Listing webhook endpoints"
     );
 
-    let endpoints = repositories::list_webhooks(&state.pool, auth.business_id)
+    let (endpoints, next_cursor) = repositories::list_webhooks(&state.pool, auth.business_id, limit, cursor)
         .await
         .map_err(|e| {
             tracing::error!(
@@ -553,14 +563,17 @@ pub async fn list_webhooks(
         .into_iter()
         .map(WebhookEndpointResponse::from)
         .collect();
+    let next_cursor_str = next_cursor.map(|id| id.to_string());
 
     debug!(
         business_id = %auth.business_id,
         count = responses.len(),
+        has_more = next_cursor_str.is_some(),
         "Webhook endpoints listed successfully"
     );
 
-    Ok((StatusCode::OK, Json(responses)))
+    Ok((StatusCode::OK, Json(PaginatedResponse::new(responses, next_cursor_str)))
+    )
 }
 
 /// Delete a webhook endpoint

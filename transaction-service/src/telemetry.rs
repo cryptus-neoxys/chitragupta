@@ -152,6 +152,7 @@ pub fn init_metrics() -> MetricsHandle {
 }
 
 /// Record HTTP request metrics
+#[allow(dead_code)]
 pub fn record_http_request(method: &str, path: &str, status: u16, duration_secs: f64) {
     let labels = [
         ("method", method.to_string()),
@@ -181,6 +182,7 @@ pub fn record_rate_limit_exceeded(api_key_id: &str) {
 }
 
 /// Update active connections gauge
+#[allow(dead_code)]
 pub fn set_active_connections(count: f64) {
     gauge!("active_connections").set(count);
 }

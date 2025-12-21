@@ -23,7 +23,6 @@ pub async fn enqueue_transaction_event(
     pool: &PgPool,
     transaction: &Transaction,
 ) {
-    // Get all active webhooks for this business
     let endpoints = match repositories::list_active_webhooks_for_business(pool, transaction.business_id).await {
         Ok(endpoints) => endpoints,
         Err(e) => {
@@ -48,7 +47,6 @@ pub async fn enqueue_transaction_event(
 
     let endpoint_count = endpoints.len();
 
-    // Build the event payload
     let payload = json!({
         "event_type": EVENT_TRANSACTION_CREATED,
         "transaction_id": transaction.id,
@@ -62,7 +60,6 @@ pub async fn enqueue_transaction_event(
         "timestamp": Utc::now().to_rfc3339(),
     });
 
-    // Enqueue event for each endpoint
     for endpoint in endpoints {
         match repositories::insert_webhook_event(
             pool,
@@ -85,7 +82,6 @@ pub async fn enqueue_transaction_event(
                     transaction_id = %transaction.id,
                     "Failed to enqueue webhook event"
                 );
-                // Continue with other endpoints
             }
         }
     }

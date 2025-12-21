@@ -10,10 +10,6 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 use validator::Validate;
 
-// =============================================================================
-// Common Response Types
-// =============================================================================
-
 /// Paginated response wrapper
 #[derive(Debug, Serialize, ToSchema)]
 pub struct PaginatedResponse<T: Serialize> {
@@ -37,10 +33,6 @@ impl<T: Serialize> PaginatedResponse<T> {
     }
 }
 
-// =============================================================================
-// Account DTOs
-// =============================================================================
-
 /// Request to create a new account
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct CreateAccountRequest {
@@ -62,16 +54,11 @@ lazy_static::lazy_static! {
 /// Account response
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AccountResponse {
-    /// Unique account identifier
     pub id: Uuid,
-    /// Account name
     pub name: String,
-    /// Current balance (never negative)
     #[schema(value_type = f64, example = 1000.50)]
     pub balance: Decimal,
-    /// Currency code (always USD for now)
     pub currency: String,
-    /// When the account was created
     pub created_at: DateTime<Utc>,
 }
 
@@ -87,14 +74,9 @@ impl From<crate::domain::models::Account> for AccountResponse {
     }
 }
 
-// =============================================================================
-// Pagination Query Parameters
-// =============================================================================
-
 /// Query parameters for list endpoints with cursor pagination
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct PaginationParams {
-    /// Maximum number of items to return (1-100, default 20)
     #[serde(default = "default_limit")]
     pub limit: u32,
     /// Cursor for pagination (opaque string from previous response)
@@ -115,25 +97,17 @@ impl Default for PaginationParams {
 }
 
 impl PaginationParams {
-    /// Clamp limit to valid range
     pub fn effective_limit(&self) -> u32 {
         self.limit.clamp(1, 100)
     }
 }
 
-// =============================================================================
-// Transaction DTOs
-// =============================================================================
-
 /// Transaction type for API requests
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TransactionType {
-    /// Add funds to an account
     Credit,
-    /// Remove funds from an account
     Debit,
-    /// Move funds between two accounts
     Transfer,
 }
 
@@ -147,15 +121,11 @@ impl From<TransactionType> for crate::domain::models::TransactionType {
     }
 }
 
-/// Maximum amount allowed (prevents potential overflow issues)
 const MAX_AMOUNT: &str = "999999999999.999999";
-/// Minimum amount (must be positive)
 const MIN_AMOUNT: &str = "0.000001";
 
-/// Request to create a new transaction
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct CreateTransactionRequest {
-    /// Type of transaction
     #[serde(rename = "type")]
     pub transaction_type: TransactionType,
     
@@ -179,12 +149,10 @@ pub struct CreateTransactionRequest {
 impl CreateTransactionRequest {
     /// Validate the transaction request beyond basic field validation
     pub fn validate_business_rules(&self) -> Result<(), String> {
-        // Validate amount is positive
         if self.amount <= Decimal::ZERO {
             return Err("Amount must be positive".to_string());
         }
         
-        // Validate amount is within acceptable range
         let max_amount: Decimal = MAX_AMOUNT.parse().unwrap();
         let min_amount: Decimal = MIN_AMOUNT.parse().unwrap();
         
@@ -196,13 +164,11 @@ impl CreateTransactionRequest {
             return Err(format!("Amount exceeds maximum of {}", MAX_AMOUNT));
         }
         
-        // Validate amount precision (max 6 decimal places)
         let scale = self.amount.scale();
         if scale > 6 {
             return Err("Amount cannot have more than 6 decimal places".to_string());
         }
         
-        // Validate account IDs based on transaction type
         match self.transaction_type {
             TransactionType::Credit => {
                 if self.destination_account_id.is_none() {
@@ -231,7 +197,6 @@ impl CreateTransactionRequest {
     }
 }
 
-/// Transaction response
 #[derive(Debug, Serialize, ToSchema)]
 pub struct TransactionResponse {
     /// Unique transaction identifier
@@ -384,16 +349,12 @@ impl CreateWebhookRequest {
 /// Response for a webhook endpoint
 #[derive(Debug, Serialize, ToSchema)]
 pub struct WebhookEndpointResponse {
-    /// Unique webhook endpoint ID
     pub id: Uuid,
-    /// The URL receiving webhook events
     pub url: String,
     /// The signing secret (only shown on creation)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret: Option<String>,
-    /// Whether the endpoint is active
     pub is_active: bool,
-    /// When the endpoint was created
     pub created_at: DateTime<Utc>,
 }
 
@@ -409,24 +370,4 @@ impl From<crate::domain::models::WebhookEndpoint> for WebhookEndpointResponse {
     }
 }
 
-/// Webhook event payload sent to endpoints
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct WebhookEventPayload {
-    /// Type of event (e.g., "transaction.created")
-    pub event_type: String,
-    /// ID of the related transaction
-    pub transaction_id: Uuid,
-    /// ID of the source account (if applicable)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_account_id: Option<Uuid>,
-    /// ID of the destination account (if applicable)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub destination_account_id: Option<Uuid>,
-    /// Transaction amount
-    #[schema(value_type = f64, example = 100.50)]
-    pub amount: Decimal,
-    /// Transaction type
-    pub transaction_type: String,
-    /// When the event occurred
-    pub timestamp: DateTime<Utc>,
-}
+

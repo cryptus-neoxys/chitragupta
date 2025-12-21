@@ -76,13 +76,11 @@ pub async fn start_webhook_worker(
     loop {
         poll_interval.tick().await;
 
-        // Check for shutdown signal
         if shutdown.load(Ordering::Relaxed) {
             info!("Webhook worker received shutdown signal");
             break;
         }
 
-        // Poll and deliver events
         if let Err(e) = poll_and_deliver(&pool, &client, config.batch_size).await {
             error!(error = %e, "Error in webhook polling loop");
         }

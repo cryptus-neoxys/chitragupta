@@ -47,6 +47,7 @@ pub enum IdempotencyCheck {
 pub struct IdempotencyContext {
     pub business_id: Uuid,
     pub key: String,
+    #[allow(dead_code)]
     pub request_hash: String,
 }
 
