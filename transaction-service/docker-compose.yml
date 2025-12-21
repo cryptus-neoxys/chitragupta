@@ -14,48 +14,59 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: txn-postgres
+    # ports:
+    #   - "5432:5432"  # Commented to avoid conflict with local postgres
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: transactions
-    ports:
-      - "5432:5432"
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=transactions
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    networks:
+      - txn-network
+    restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 5s
+      test: ["CMD-SHELL", "pg_isready -U postgres -d transactions"]
+      interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 10s
 
   redis:
     image: redis:7-alpine
     container_name: txn-redis
-    ports:
-      - "6379:6379"
+    # ports:
+    #   - "6379:6379"  # Commented to avoid conflict with local redis
+    volumes:
+      - redis_data:/data
+    networks:
+      - txn-network
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
+      interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 5s
+    command: redis-server --appendonly yes
 
   # Transaction Service
 
-  transaction-service:
+  txn-service:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: txn-service
     environment:
-      DATABASE_URL: postgres://postgres:postgres@postgres:5432/transactions
-      REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgres://postgres:postgres@txn-postgres:5432/transactions
+      REDIS_URL: redis://txn-redis:6379
       API_PORT: "8080"
       LOG_LEVEL: INFO
       ALLOW_HTTP_WEBHOOKS: "true"
       RATE_LIMIT_PER_MINUTE: "100"
       # OpenTelemetry Configuration
       OTEL_ENABLED: "true"
-      OTEL_SERVICE_NAME: transaction-service
+      OTEL_SERVICE_NAME: txn-service
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
     ports:
       - "8080:8080"
@@ -66,6 +77,8 @@ services:
         condition: service_healthy
       otel-collector:
         condition: service_started
+    networks:
+      - txn-network
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 10s
@@ -88,6 +101,8 @@ services:
       - "8889:8889"     # Prometheus metrics exporter
     depends_on:
       - jaeger
+    networks:
+      - txn-network
 
   jaeger:
     image: jaegertracing/all-in-one:1.52
@@ -97,6 +112,8 @@ services:
     ports:
       - "16686:16686"   # Jaeger UI
       - "14250:14250"   # Jaeger gRPC
+    networks:
+      - txn-network
 
   prometheus:
     image: prom/prometheus:v2.48.0
@@ -111,8 +128,9 @@ services:
     ports:
       - "9090:9090"
     depends_on:
-      - transaction-service
       - otel-collector
+    networks:
+      - txn-network
 
   grafana:
     image: grafana/grafana:10.2.2
@@ -128,8 +146,19 @@ services:
     depends_on:
       - prometheus
       - jaeger
+    networks:
+      - txn-network
 
 volumes:
   postgres_data:
+    driver: local
+  redis_data:
+    driver: local
   prometheus_data:
+    driver: local
   grafana_data:
+    driver: local
+
+networks:
+  txn-network:
+    driver: bridge

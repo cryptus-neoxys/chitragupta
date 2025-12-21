@@ -158,6 +158,21 @@ async fn timeout_middleware(request: Request<Body>, next: Next) -> Response {
     }
 }
 
+/// HTTP metrics middleware - records request count and duration
+async fn http_metrics_middleware(request: Request<Body>, next: Next) -> Response {
+    let method = request.method().to_string();
+    let path = request.uri().path().to_string();
+    
+    let start = std::time::Instant::now();
+    let response = next.run(request).await;
+    let duration_secs = start.elapsed().as_secs_f64();
+    
+    let status = response.status().as_u16();
+    telemetry::record_http_request(&method, &path, status, duration_secs);
+    
+    response
+}
+
 /// Authentication middleware (for state-aware usage)
 async fn auth_middleware_fn(
     State(state): State<AppState>,
@@ -255,18 +270,20 @@ fn build_router(state: AppState) -> Router {
         // Nested under /v1 prefix
         .nest("/v1", api_v1_routes(state))
         // Apply middleware layers (order: bottom layer runs first on request)
-        // 1. Request body size limit
+        // 1. HTTP metrics (outermost - records all requests)
+        .layer(middleware::from_fn(http_metrics_middleware))
+        // 2. Request body size limit
         .layer(RequestBodyLimitLayer::new(1024 * 1024)) // 1MB
-        // 2. Request timeout
+        // 3. Request timeout
         .layer(middleware::from_fn(timeout_middleware))
-        // 3. Security headers
+        // 4. Security headers
         .layer(middleware::from_fn(security_headers_middleware))
-        // 4. CORS
+        // 5. CORS
         .layer(cors)
-        // 5. Request ID generation and propagation
+        // 6. Request ID generation and propagation
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .layer(PropagateRequestIdLayer::x_request_id())
-        // 6. HTTP request/response tracing
+        // 7. HTTP request/response tracing
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(DefaultMakeSpan::new().level(Level::INFO))

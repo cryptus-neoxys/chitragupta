@@ -152,7 +152,6 @@ pub fn init_metrics() -> MetricsHandle {
 }
 
 /// Record HTTP request metrics
-#[allow(dead_code)]
 pub fn record_http_request(method: &str, path: &str, status: u16, duration_secs: f64) {
     let labels = [
         ("method", method.to_string()),

@@ -232,12 +232,54 @@ transaction-service/
 - [x] API key authentication middleware
 - [x] Account endpoints (CRUD)
 - [x] Transaction endpoints (Credit/Debit/Transfer)
-- [ ] Webhook system (in progress)
+- [x] Webhook system (registration + background delivery)
 - [x] OpenAPI documentation & health check
 
 ### Phase 2 - Reliability & Security
-- [ ] Idempotency middleware
-- [ ] Rate limiting
+- [x] Idempotency middleware (`Idempotency-Key` header)
+- [x] Rate limiting (Redis-based, per API key)
 
 ### Phase 3 - Observability
-- [ ] OpenTelemetry integration
+- [x] OpenTelemetry integration (OTLP export)
+- [x] Prometheus metrics (`/metrics` endpoint)
+- [x] HTTP metrics middleware
+- [x] Webhook delivery metrics
+- [x] Rate limit metrics
+- [x] Docker Compose with Jaeger/Prometheus/Grafana
+
+## Observability
+
+### Metrics Endpoint
+
+```bash
+curl http://localhost:8080/metrics
+```
+
+Exposed metrics:
+- `http_requests_total{method, path, status}` - HTTP request count
+- `http_request_duration_seconds{method, path, status}` - Request duration histogram
+- `webhook_deliveries_total{status, endpoint_id}` - Webhook delivery count
+- `webhook_delivery_duration_seconds{status, endpoint_id}` - Webhook delivery duration
+- `rate_limit_exceeded_total{api_key_id}` - Rate limit violations
+
+### Full Observability Stack
+
+Start the complete stack with Docker Compose:
+
+```bash
+docker compose up -d
+```
+
+Access:
+- **Transaction Service**: http://localhost:8080
+- **Jaeger UI** (traces): http://localhost:16686
+- **Prometheus** (metrics): http://localhost:9090
+- **Grafana** (dashboards): http://localhost:3000 (admin:admin)
+
+### Environment Variables
+
+| Variable                      | Default               | Description                  |
+| ----------------------------- | --------------------- | ---------------------------- |
+| `OTEL_ENABLED`                | `false`               | Enable OpenTelemetry tracing |
+| `OTEL_SERVICE_NAME`           | `transaction-service` | Service name in traces       |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | -                     | OTLP gRPC endpoint           |
