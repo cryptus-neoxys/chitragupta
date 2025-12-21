@@ -13,6 +13,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::domain::models::Transaction;
+use crate::domain::services::webhook;
 use crate::error::AppError;
 use crate::infra::repositories;
 
@@ -95,6 +96,9 @@ impl TransactionService {
             new_balance = %account.balance,
             "Credit transaction completed successfully"
         );
+
+        // Enqueue webhook events (best-effort, non-blocking)
+        webhook::enqueue_transaction_event(pool, &transaction).await;
 
         Ok(transaction)
     }
@@ -208,6 +212,9 @@ impl TransactionService {
             new_balance = %updated_account.balance,
             "Debit transaction completed successfully"
         );
+
+        // Enqueue webhook events (best-effort, non-blocking)
+        webhook::enqueue_transaction_event(pool, &transaction).await;
 
         Ok(transaction)
     }
@@ -336,6 +343,9 @@ impl TransactionService {
             amount = %amount,
             "Transfer transaction completed successfully"
         );
+
+        // Enqueue webhook events (best-effort, non-blocking)
+        webhook::enqueue_transaction_event(pool, &transaction).await;
 
         Ok(transaction)
     }
