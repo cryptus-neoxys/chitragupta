@@ -1,0 +1,227 @@
+//! Transaction Service - Main Entry Point
+//!
+//! Initializes logging, loads configuration, sets up the HTTP server with middleware,
+//! and handles graceful shutdown.
+
+mod config;
+mod error;
+mod logging;
+
+use axum::{
+    body::Body,
+    http::{header, HeaderValue, Method, Request, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
+use serde::Serialize;
+use std::{net::SocketAddr, time::Duration};
+use tokio::signal;
+use tower_http::{
+    cors::CorsLayer,
+    limit::RequestBodyLimitLayer,
+    request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
+    trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
+};
+use tracing::{info, Level};
+
+use crate::config::Config;
+
+/// Health check response
+#[derive(Debug, Serialize)]
+struct HealthResponse {
+    status: String,
+    version: String,
+}
+
+/// Health check endpoint
+async fn health_check() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "healthy".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    })
+}
+
+/// Security headers middleware
+async fn security_headers_middleware(
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+
+    // X-Content-Type-Options: Prevents MIME type sniffing
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+
+    // X-Frame-Options: Prevents clickjacking
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("DENY"),
+    );
+
+    // X-XSS-Protection: Legacy XSS protection (for older browsers)
+    headers.insert(
+        "X-XSS-Protection",
+        HeaderValue::from_static("1; mode=block"),
+    );
+
+    // Referrer-Policy: Controls referrer information
+    headers.insert(
+        "Referrer-Policy",
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+
+    // Content-Security-Policy: Basic CSP
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'self'"),
+    );
+
+    response
+}
+
+/// Request timeout middleware
+async fn timeout_middleware(
+    request: Request<Body>,
+    next: Next,
+) -> Result<Response, Response> {
+    match tokio::time::timeout(Duration::from_secs(30), next.run(request)).await {
+        Ok(response) => Ok(response),
+        Err(_) => Err((
+            StatusCode::REQUEST_TIMEOUT,
+            Json(serde_json::json!({
+                "error": {
+                    "code": "REQUEST_TIMEOUT",
+                    "message": "Request timed out",
+                    "retryable": true
+                }
+            })),
+        )
+            .into_response()),
+    }
+}
+
+/// Build the CORS layer with configured origins
+fn build_cors_layer(config: &Config) -> CorsLayer {
+    let origins: Vec<HeaderValue> = config
+        .cors_allowed_origins
+        .iter()
+        .filter_map(|origin| origin.parse().ok())
+        .collect();
+
+    if origins.is_empty() {
+        // Fallback to a restrictive default
+        CorsLayer::new()
+            .allow_origin("http://localhost:3000".parse::<HeaderValue>().unwrap())
+            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+            .max_age(Duration::from_secs(3600))
+    } else {
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+            .max_age(Duration::from_secs(3600))
+    }
+}
+
+/// Build the application router with all middleware
+fn build_router(config: &Config) -> Router {
+    // Build CORS layer
+    let cors = build_cors_layer(config);
+
+    // Build the router with layers applied in correct order
+    // Layers are applied bottom-up, so the last layer is executed first
+    Router::new()
+        // Health check endpoint (no auth required)
+        .route("/health", get(health_check))
+        // API v1 routes (will be added later)
+        // .nest("/v1", api_routes)
+        // Apply middleware layers (order: bottom layer runs first on request)
+        // 1. Request body size limit
+        .layer(RequestBodyLimitLayer::new(config.max_body_size))
+        // 2. Request timeout
+        .layer(middleware::from_fn(timeout_middleware))
+        // 3. Security headers
+        .layer(middleware::from_fn(security_headers_middleware))
+        // 4. CORS
+        .layer(cors)
+        // 5. Request ID generation and propagation
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+        .layer(PropagateRequestIdLayer::x_request_id())
+        // 6. HTTP request/response tracing
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+                .on_response(DefaultOnResponse::new().level(Level::INFO)),
+        )
+}
+
+/// Graceful shutdown signal handler
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        signal::ctrl_c()
+            .await
+            .expect("Failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        signal::unix::signal(signal::unix::SignalKind::terminate())
+            .expect("Failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            info!("Received Ctrl+C, initiating graceful shutdown...");
+        }
+        _ = terminate => {
+            info!("Received SIGTERM, initiating graceful shutdown...");
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Load configuration first (before logging, so we can configure log level)
+    let config = Config::from_env().map_err(|e| {
+        eprintln!("Failed to load configuration: {}", e);
+        e
+    })?;
+
+    // Initialize logging
+    logging::init_logging(&config.log_level);
+
+    info!(
+        api_port = config.api_port,
+        log_level = %config.log_level,
+        "Starting Transaction Service"
+    );
+
+    // Build the router with middleware
+    let app = build_router(&config);
+
+    // Create the server address
+    let addr = SocketAddr::from(([0, 0, 0, 0], config.api_port));
+    info!(%addr, "Server listening");
+
+    // Create the TCP listener
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+
+    // Start the server with graceful shutdown
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    info!("Server shutdown complete");
+    Ok(())
+}
