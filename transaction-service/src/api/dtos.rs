@@ -269,4 +269,164 @@ impl From<crate::domain::models::Transaction> for TransactionResponse {
     }
 }
 
-// TODO: Task 6 - Add Webhook DTOs
+// =============================================================================
+// Webhook DTOs
+// =============================================================================
+
+/// Request to create a new webhook endpoint
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct CreateWebhookRequest {
+    /// The URL to receive webhook events
+    #[schema(example = "https://example.com/webhooks")]
+    pub url: String,
+}
+
+impl CreateWebhookRequest {
+    /// Validate the webhook URL for security (SSRF protection)
+    /// 
+    /// Blocks:
+    /// - localhost / 127.0.0.1
+    /// - Private IP ranges (10.x.x.x, 192.168.x.x, 172.16-31.x.x)
+    /// - Link-local (169.254.x.x)
+    /// - Loopback IPv6 (::1)
+    /// 
+    /// In production, also requires HTTPS unless ALLOW_HTTP_WEBHOOKS=true
+    pub fn validate_url(&self, allow_http: bool) -> Result<(), String> {
+        use std::net::IpAddr;
+        use url::Url;
+
+        // Parse the URL
+        let parsed = Url::parse(&self.url)
+            .map_err(|e| format!("Invalid URL: {}", e))?;
+
+        // Check scheme
+        let scheme = parsed.scheme();
+        if scheme != "https" && scheme != "http" {
+            return Err("URL must use http or https scheme".to_string());
+        }
+        if scheme == "http" && !allow_http {
+            return Err("HTTPS is required for webhook URLs in production".to_string());
+        }
+
+        // Get host
+        let host = parsed.host_str()
+            .ok_or_else(|| "URL must have a host".to_string())?;
+
+        // Block localhost variants
+        let host_lower = host.to_lowercase();
+        if host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "::1" {
+            return Err("Webhook URLs cannot point to localhost".to_string());
+        }
+
+        // Try to parse as IP address
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if Self::is_private_ip(&ip) {
+                return Err("Webhook URLs cannot point to private IP addresses".to_string());
+            }
+        }
+
+        // Check for DNS rebinding attempts via special hostnames
+        if host_lower.ends_with(".local") || host_lower.ends_with(".internal") {
+            return Err("Webhook URLs cannot use internal hostnames".to_string());
+        }
+
+        Ok(())
+    }
+
+    fn is_private_ip(ip: &std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(ipv4) => {
+                // Loopback
+                if ipv4.is_loopback() { return true; }
+                
+                let octets = ipv4.octets();
+                
+                // 10.0.0.0/8
+                if octets[0] == 10 { return true; }
+                
+                // 172.16.0.0/12
+                if octets[0] == 172 && (16..=31).contains(&octets[1]) { return true; }
+                
+                // 192.168.0.0/16
+                if octets[0] == 192 && octets[1] == 168 { return true; }
+                
+                // 169.254.0.0/16 (link-local)
+                if octets[0] == 169 && octets[1] == 254 { return true; }
+                
+                // 127.0.0.0/8
+                if octets[0] == 127 { return true; }
+                
+                // 0.0.0.0/8
+                if octets[0] == 0 { return true; }
+                
+                false
+            }
+            std::net::IpAddr::V6(ipv6) => {
+                // Loopback (::1)
+                if ipv6.is_loopback() { return true; }
+                
+                // Unspecified (::)
+                if ipv6.is_unspecified() { return true; }
+                
+                // Link-local (fe80::/10)
+                let segments = ipv6.segments();
+                if (segments[0] & 0xffc0) == 0xfe80 { return true; }
+                
+                // Unique local (fc00::/7)
+                if (segments[0] & 0xfe00) == 0xfc00 { return true; }
+                
+                false
+            }
+        }
+    }
+}
+
+/// Response for a webhook endpoint
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WebhookEndpointResponse {
+    /// Unique webhook endpoint ID
+    pub id: Uuid,
+    /// The URL receiving webhook events
+    pub url: String,
+    /// The signing secret (only shown on creation)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Whether the endpoint is active
+    pub is_active: bool,
+    /// When the endpoint was created
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<crate::domain::models::WebhookEndpoint> for WebhookEndpointResponse {
+    fn from(endpoint: crate::domain::models::WebhookEndpoint) -> Self {
+        Self {
+            id: endpoint.id,
+            url: endpoint.url,
+            secret: None, // Secret is only shown on creation
+            is_active: endpoint.is_active,
+            created_at: endpoint.created_at,
+        }
+    }
+}
+
+/// Webhook event payload sent to endpoints
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WebhookEventPayload {
+    /// Type of event (e.g., "transaction.created")
+    pub event_type: String,
+    /// ID of the related transaction
+    pub transaction_id: Uuid,
+    /// ID of the source account (if applicable)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_account_id: Option<Uuid>,
+    /// ID of the destination account (if applicable)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_account_id: Option<Uuid>,
+    /// Transaction amount
+    #[schema(value_type = f64, example = 100.50)]
+    pub amount: Decimal,
+    /// Transaction type
+    pub transaction_type: String,
+    /// When the event occurred
+    pub timestamp: DateTime<Utc>,
+}

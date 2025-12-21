@@ -18,7 +18,7 @@ use rust_decimal::Decimal;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::domain::models::{Account, Transaction};
+use crate::domain::models::{Account, Transaction, WebhookEndpoint, WebhookEvent, WebhookEventStatus};
 
 // =============================================================================
 // Account Repository
@@ -336,4 +336,203 @@ pub async fn list_transactions_for_account(
     Ok((transactions, next_cursor))
 }
 
-// TODO: Task 6 - Add Webhook repository functions
+// =============================================================================
+// Webhook Repository
+// =============================================================================
+
+/// Create a new webhook endpoint for a business
+pub async fn create_webhook(
+    pool: &PgPool,
+    business_id: Uuid,
+    url: &str,
+    secret: &str,
+) -> Result<WebhookEndpoint, sqlx::Error> {
+    let now = Utc::now();
+    
+    sqlx::query_as::<_, WebhookEndpoint>(
+        r#"
+        INSERT INTO webhook_endpoints (business_id, url, secret, is_active, created_at)
+        VALUES ($1, $2, $3, true, $4)
+        RETURNING id, business_id, url, secret, is_active, created_at
+        "#,
+    )
+    .bind(business_id)
+    .bind(url)
+    .bind(secret)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// List webhook endpoints for a business
+pub async fn list_webhooks(
+    pool: &PgPool,
+    business_id: Uuid,
+) -> Result<Vec<WebhookEndpoint>, sqlx::Error> {
+    sqlx::query_as::<_, WebhookEndpoint>(
+        r#"
+        SELECT id, business_id, url, secret, is_active, created_at
+        FROM webhook_endpoints
+        WHERE business_id = $1
+        ORDER BY created_at DESC
+        "#,
+    )
+    .bind(business_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Get a webhook endpoint by ID with ownership check
+pub async fn get_webhook_by_id(
+    pool: &PgPool,
+    webhook_id: Uuid,
+    business_id: Uuid,
+) -> Result<Option<WebhookEndpoint>, sqlx::Error> {
+    sqlx::query_as::<_, WebhookEndpoint>(
+        r#"
+        SELECT id, business_id, url, secret, is_active, created_at
+        FROM webhook_endpoints
+        WHERE id = $1 AND business_id = $2
+        "#,
+    )
+    .bind(webhook_id)
+    .bind(business_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Delete a webhook endpoint with ownership check
+pub async fn delete_webhook(
+    pool: &PgPool,
+    webhook_id: Uuid,
+    business_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        r#"
+        DELETE FROM webhook_endpoints
+        WHERE id = $1 AND business_id = $2
+        "#,
+    )
+    .bind(webhook_id)
+    .bind(business_id)
+    .execute(pool)
+    .await?;
+    
+    Ok(result.rows_affected() > 0)
+}
+
+/// List all active webhook endpoints for a business
+pub async fn list_active_webhooks_for_business(
+    pool: &PgPool,
+    business_id: Uuid,
+) -> Result<Vec<WebhookEndpoint>, sqlx::Error> {
+    sqlx::query_as::<_, WebhookEndpoint>(
+        r#"
+        SELECT id, business_id, url, secret, is_active, created_at
+        FROM webhook_endpoints
+        WHERE business_id = $1 AND is_active = true
+        "#,
+    )
+    .bind(business_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Insert a new webhook event to be delivered
+pub async fn insert_webhook_event(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> Result<WebhookEvent, sqlx::Error> {
+    let now = Utc::now();
+    
+    sqlx::query_as::<_, WebhookEvent>(
+        r#"
+        INSERT INTO webhook_events (endpoint_id, event_type, payload, status, attempt_count, next_retry_at, created_at)
+        VALUES ($1, $2, $3, 'PENDING', 0, $4, $4)
+        RETURNING id, endpoint_id, event_type, payload, status, attempt_count, next_retry_at, last_error, created_at
+        "#,
+    )
+    .bind(endpoint_id)
+    .bind(event_type)
+    .bind(payload)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+
+/// Get pending webhook events that are ready for delivery
+/// Uses FOR UPDATE SKIP LOCKED to allow concurrent workers
+pub async fn get_pending_webhook_events(
+    pool: &PgPool,
+    limit: i32,
+) -> Result<Vec<WebhookEvent>, sqlx::Error> {
+    let now = Utc::now();
+    
+    sqlx::query_as::<_, WebhookEvent>(
+        r#"
+        SELECT id, endpoint_id, event_type, payload, status, attempt_count, next_retry_at, last_error, created_at
+        FROM webhook_events
+        WHERE status = 'PENDING' AND next_retry_at <= $1
+        ORDER BY next_retry_at ASC
+        LIMIT $2
+        FOR UPDATE SKIP LOCKED
+        "#,
+    )
+    .bind(now)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// Update webhook event status after delivery attempt
+pub async fn update_webhook_event_status(
+    pool: &PgPool,
+    event_id: Uuid,
+    status: WebhookEventStatus,
+    attempt_count: i32,
+    next_retry_at: Option<chrono::DateTime<Utc>>,
+) -> Result<(), sqlx::Error> {
+    let now = Utc::now();
+    let status_str = match status {
+        WebhookEventStatus::Pending => "PENDING",
+        WebhookEventStatus::Delivered => "DELIVERED",
+        WebhookEventStatus::Failed => "FAILED",
+    };
+    
+    sqlx::query(
+        r#"
+        UPDATE webhook_events
+        SET status = $1, attempt_count = $2, last_attempt_at = $3, next_retry_at = $4
+        WHERE id = $5
+        "#,
+    )
+    .bind(status_str)
+    .bind(attempt_count)
+    .bind(now)
+    .bind(next_retry_at)
+    .bind(event_id)
+    .execute(pool)
+    .await?;
+    
+    Ok(())
+}
+
+/// Get webhook endpoint by ID (for worker use, no business check)
+pub async fn get_webhook_endpoint(
+    pool: &PgPool,
+    endpoint_id: Uuid,
+) -> Result<Option<WebhookEndpoint>, sqlx::Error> {
+    sqlx::query_as::<_, WebhookEndpoint>(
+        r#"
+        SELECT id, business_id, url, secret, is_active, created_at
+        FROM webhook_endpoints
+        WHERE id = $1
+        "#,
+    )
+    .bind(endpoint_id)
+    .fetch_optional(pool)
+    .await
+}

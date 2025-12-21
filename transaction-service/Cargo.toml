@@ -24,6 +24,7 @@ tower = "0.5.2"
 tower-http = { version = "0.6.8", features = ["cors", "trace", "request-id", "timeout", "limit"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["json", "env-filter"] }
+url = "2.5.7"
 utoipa = { version = "5.4.0", features = ["axum_extras", "uuid", "chrono"] }
 utoipa-axum = "0.2.0"
 utoipa-swagger-ui = { version = "9.0.2", features = ["axum"] }

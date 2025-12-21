@@ -16,6 +16,7 @@ use validator::Validate;
 use crate::{
     api::dtos::{
         AccountResponse, CreateAccountRequest, CreateTransactionRequest,
+        CreateWebhookRequest, WebhookEndpointResponse,
         PaginatedResponse, PaginationParams, TransactionResponse, TransactionType,
     },
     domain::models::AuthenticatedBusiness,
@@ -383,4 +384,184 @@ pub async fn list_account_transactions(
     ))
 }
 
-// TODO: Task 6 - Add Webhook handlers
+// =============================================================================
+// Webhook Handlers
+// =============================================================================
+
+/// Create a new webhook endpoint
+#[utoipa::path(
+    post,
+    path = "/v1/webhooks",
+    tag = "webhooks",
+    request_body = crate::api::dtos::CreateWebhookRequest,
+    responses(
+        (status = 201, description = "Webhook endpoint created", body = crate::api::dtos::WebhookEndpointResponse),
+        (status = 400, description = "Invalid URL", body = crate::api::openapi::ApiError),
+        (status = 401, description = "Missing or invalid API key", body = crate::api::openapi::ApiError),
+    ),
+    security(("api_key" = []))
+)]
+pub async fn create_webhook(
+    auth: AuthenticatedBusiness,
+    State(state): State<AppState>,
+    Json(req): Json<CreateWebhookRequest>,
+) -> AppResult<impl IntoResponse> {
+    // Validate URL (allow HTTP in dev mode via config)
+    let allow_http = state.config.allow_http_webhooks;
+    req.validate_url(allow_http).map_err(|msg| {
+        warn!(
+            business_id = %auth.business_id,
+            url = %req.url,
+            error = %msg,
+            "Webhook URL validation failed"
+        );
+        AppError::Validation(msg)
+    })?;
+
+    // Generate a random secret for signing
+    let secret = generate_webhook_secret();
+
+    info!(
+        business_id = %auth.business_id,
+        url = %req.url,
+        "Creating webhook endpoint"
+    );
+
+    let endpoint = repositories::create_webhook(
+        &state.pool,
+        auth.business_id,
+        &req.url,
+        &secret,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(
+            error = %e,
+            business_id = %auth.business_id,
+            "Failed to create webhook endpoint"
+        );
+        AppError::Database(e)
+    })?;
+
+    // Return response with the secret visible (only on creation)
+    let mut response = WebhookEndpointResponse::from(endpoint);
+    response.secret = Some(secret);
+
+    info!(
+        business_id = %auth.business_id,
+        webhook_id = %response.id,
+        "Webhook endpoint created successfully"
+    );
+
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// List all webhook endpoints for the business
+#[utoipa::path(
+    get,
+    path = "/v1/webhooks",
+    tag = "webhooks",
+    responses(
+        (status = 200, description = "List of webhook endpoints", body = Vec<crate::api::dtos::WebhookEndpointResponse>),
+        (status = 401, description = "Missing or invalid API key", body = crate::api::openapi::ApiError),
+    ),
+    security(("api_key" = []))
+)]
+pub async fn list_webhooks(
+    auth: AuthenticatedBusiness,
+    State(state): State<AppState>,
+) -> AppResult<impl IntoResponse> {
+    debug!(
+        business_id = %auth.business_id,
+        "Listing webhook endpoints"
+    );
+
+    let endpoints = repositories::list_webhooks(&state.pool, auth.business_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                error = %e,
+                business_id = %auth.business_id,
+                "Failed to list webhook endpoints"
+            );
+            AppError::Database(e)
+        })?;
+
+    let responses: Vec<WebhookEndpointResponse> = endpoints
+        .into_iter()
+        .map(WebhookEndpointResponse::from)
+        .collect();
+
+    debug!(
+        business_id = %auth.business_id,
+        count = responses.len(),
+        "Webhook endpoints listed successfully"
+    );
+
+    Ok((StatusCode::OK, Json(responses)))
+}
+
+/// Delete a webhook endpoint
+#[utoipa::path(
+    delete,
+    path = "/v1/webhooks/{id}",
+    tag = "webhooks",
+    params(
+        ("id" = Uuid, Path, description = "Webhook endpoint ID")
+    ),
+    responses(
+        (status = 204, description = "Webhook endpoint deleted"),
+        (status = 401, description = "Missing or invalid API key", body = crate::api::openapi::ApiError),
+        (status = 404, description = "Webhook endpoint not found", body = crate::api::openapi::ApiError),
+    ),
+    security(("api_key" = []))
+)]
+pub async fn delete_webhook(
+    auth: AuthenticatedBusiness,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> AppResult<impl IntoResponse> {
+    debug!(
+        business_id = %auth.business_id,
+        webhook_id = %id,
+        "Deleting webhook endpoint"
+    );
+
+    let deleted = repositories::delete_webhook(&state.pool, id, auth.business_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                error = %e,
+                business_id = %auth.business_id,
+                webhook_id = %id,
+                "Failed to delete webhook endpoint"
+            );
+            AppError::Database(e)
+        })?;
+
+    if !deleted {
+        debug!(
+            business_id = %auth.business_id,
+            webhook_id = %id,
+            "Webhook endpoint not found"
+        );
+        return Err(AppError::NotFound(format!("Webhook endpoint {}", id)));
+    }
+
+    info!(
+        business_id = %auth.business_id,
+        webhook_id = %id,
+        "Webhook endpoint deleted successfully"
+    );
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Generate a cryptographically secure random secret for webhook signing
+/// Total length: whsec_ (6) + 48 hex chars = 54 chars (fits in 64 char column)
+fn generate_webhook_secret() -> String {
+    use rand::Rng;
+    let mut rng = rand::rng();
+    let bytes: [u8; 24] = rng.random();
+    format!("whsec_{}", hex::encode(bytes))
+}

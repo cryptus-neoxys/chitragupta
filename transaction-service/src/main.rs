@@ -9,6 +9,7 @@ mod domain;
 mod error;
 mod infra;
 mod logging;
+mod worker;
 
 use axum::{
     body::Body,
@@ -21,7 +22,7 @@ use axum::{
 };
 use serde::Serialize;
 use sqlx::PgPool;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::{atomic::AtomicBool, Arc}, time::Duration};
 use tokio::signal;
 use tower_http::{
     cors::CorsLayer,
@@ -186,10 +187,11 @@ async fn get_current_business(auth: crate::domain::models::AuthenticatedBusiness
 
 /// Build the API v1 routes (authenticated)
 fn api_v1_routes() -> Router<AppState> {
-    use axum::routing::post;
+    use axum::routing::{post, delete};
     use crate::api::handlers::{
         create_account, get_account, list_accounts,
         create_transaction, get_transaction, list_account_transactions,
+        create_webhook, list_webhooks, delete_webhook,
     };
     
     Router::new()
@@ -202,9 +204,9 @@ fn api_v1_routes() -> Router<AppState> {
         .route("/transactions", post(create_transaction))
         .route("/transactions/{id}", get(get_transaction))
         .route("/accounts/{account_id}/transactions", get(list_account_transactions))
-        // TODO: Task 6 - Add webhook routes
-        // .route("/webhooks", get(list_webhooks).post(create_webhook))
-        // .route("/webhooks/{id}", delete(delete_webhook))
+        // Webhook routes (Task 6)
+        .route("/webhooks", get(list_webhooks).post(create_webhook))
+        .route("/webhooks/{id}", delete(delete_webhook))
 }
 
 /// Build the application router with all middleware
@@ -321,10 +323,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create the TCP listener
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
+    // Create shutdown signal for worker
+    let worker_shutdown = Arc::new(AtomicBool::new(false));
+    let worker_shutdown_clone = worker_shutdown.clone();
+
+    // Spawn webhook worker
+    let worker_pool = pool.clone();
+    let worker_handle = tokio::spawn(async move {
+        worker::start_webhook_worker(worker_pool, worker_shutdown_clone).await;
+    });
+    info!("Webhook worker spawned");
+
     // Start the server with graceful shutdown
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    // Signal worker to stop
+    worker_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    info!("Waiting for webhook worker to stop...");
+    let _ = worker_handle.await;
 
     // Close database pool gracefully
     info!("Closing database connections...");

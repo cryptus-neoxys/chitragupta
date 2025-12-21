@@ -79,6 +79,8 @@ pub struct MeResponse {
             crate::api::dtos::TransactionType,
             crate::api::dtos::CreateTransactionRequest,
             crate::api::dtos::TransactionResponse,
+            crate::api::dtos::CreateWebhookRequest,
+            crate::api::dtos::WebhookEndpointResponse,
         ),
     ),
     paths(
@@ -88,6 +90,9 @@ pub struct MeResponse {
         crate::api::handlers::create_transaction,
         crate::api::handlers::get_transaction,
         crate::api::handlers::list_account_transactions,
+        crate::api::handlers::create_webhook,
+        crate::api::handlers::list_webhooks,
+        crate::api::handlers::delete_webhook,
     ),
     // Security scheme for API key authentication
     security(
