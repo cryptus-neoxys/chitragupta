@@ -1,14 +1,17 @@
 //! Transaction Service - Main Entry Point
 //!
-//! Initializes logging, loads configuration, sets up the HTTP server with middleware,
-//! and handles graceful shutdown.
+//! Initializes logging, loads configuration, connects to database,
+//! sets up the HTTP server with middleware, and handles graceful shutdown.
 
 mod config;
+mod domain;
 mod error;
+mod infra;
 mod logging;
 
 use axum::{
     body::Body,
+    extract::State,
     http::{header, HeaderValue, Method, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -16,7 +19,8 @@ use axum::{
     Json, Router,
 };
 use serde::Serialize;
-use std::{net::SocketAddr, time::Duration};
+use sqlx::PgPool;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::signal;
 use tower_http::{
     cors::CorsLayer,
@@ -24,30 +28,48 @@ use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer},
 };
-use tracing::{info, Level};
+use tracing::{error, info, Level};
 
 use crate::config::Config;
+use crate::infra::db;
+
+/// Application state shared across handlers
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub config: Arc<Config>,
+}
 
 /// Health check response
 #[derive(Debug, Serialize)]
 struct HealthResponse {
     status: String,
     version: String,
+    database: String,
 }
 
-/// Health check endpoint
-async fn health_check() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "healthy".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-    })
+/// Health check endpoint with database health
+async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
+    let db_healthy = db::check_health(&state.pool).await;
+
+    let (status_code, health_status, db_status) = if db_healthy {
+        (StatusCode::OK, "healthy", "connected")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unhealthy", "disconnected")
+    };
+
+    (
+        status_code,
+        Json(HealthResponse {
+            status: health_status.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            database: db_status.to_string(),
+        }),
+    )
 }
 
 /// Security headers middleware
-async fn security_headers_middleware(
-    request: Request<Body>,
-    next: Next,
-) -> Response {
+async fn security_headers_middleware(request: Request<Body>, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
 
@@ -58,10 +80,7 @@ async fn security_headers_middleware(
     );
 
     // X-Frame-Options: Prevents clickjacking
-    headers.insert(
-        header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
 
     // X-XSS-Protection: Legacy XSS protection (for older browsers)
     headers.insert(
@@ -85,10 +104,7 @@ async fn security_headers_middleware(
 }
 
 /// Request timeout middleware
-async fn timeout_middleware(
-    request: Request<Body>,
-    next: Next,
-) -> Result<Response, Response> {
+async fn timeout_middleware(request: Request<Body>, next: Next) -> Result<Response, Response> {
     match tokio::time::timeout(Duration::from_secs(30), next.run(request)).await {
         Ok(response) => Ok(response),
         Err(_) => Err((
@@ -106,44 +122,75 @@ async fn timeout_middleware(
 }
 
 /// Build the CORS layer with configured origins
+///
+/// NOTE: We allow any headers to avoid blocking legitimate API requests.
+/// The Authorization header is essential for API key auth.
+/// In production, CORS_ALLOWED_ORIGINS should be set to specific domains.
 fn build_cors_layer(config: &Config) -> CorsLayer {
+    use tower_http::cors::Any;
+
     let origins: Vec<HeaderValue> = config
         .cors_allowed_origins
         .iter()
         .filter_map(|origin| origin.parse().ok())
         .collect();
 
+    // Common headers to expose in responses (for rate limiting, request tracking)
+    // TODO: Phase 2 - Add X-RateLimit-* headers when rate limiting is implemented
+    let expose_headers: Vec<header::HeaderName> = vec![
+        header::HeaderName::from_static("x-request-id"),
+        // X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset added in Phase 2
+    ];
+
     if origins.is_empty() {
-        // Fallback to a restrictive default
+        // Development: allow localhost:3000 with permissive headers
         CorsLayer::new()
             .allow_origin("http://localhost:3000".parse::<HeaderValue>().unwrap())
-            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
-            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::PATCH,
+                Method::OPTIONS,
+            ])
+            .allow_headers(Any) // Allow any headers - Authorization, Content-Type, Idempotency-Key, etc.
+            .expose_headers(expose_headers.clone())
             .max_age(Duration::from_secs(3600))
     } else {
         CorsLayer::new()
             .allow_origin(origins)
-            .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
-            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::PATCH,
+                Method::OPTIONS,
+            ])
+            .allow_headers(Any) // Allow any headers
+            .expose_headers(expose_headers)
             .max_age(Duration::from_secs(3600))
     }
 }
 
 /// Build the application router with all middleware
-fn build_router(config: &Config) -> Router {
+fn build_router(state: AppState) -> Router {
     // Build CORS layer
-    let cors = build_cors_layer(config);
+    let cors = build_cors_layer(&state.config);
 
     // Build the router with layers applied in correct order
     // Layers are applied bottom-up, so the last layer is executed first
     Router::new()
         // Health check endpoint (no auth required)
         .route("/health", get(health_check))
-        // API v1 routes (will be added later)
+        // API v1 routes (will be added in later tasks)
         // .nest("/v1", api_routes)
+        // Add shared state
+        .with_state(state)
         // Apply middleware layers (order: bottom layer runs first on request)
         // 1. Request body size limit
-        .layer(RequestBodyLimitLayer::new(config.max_body_size))
+        .layer(RequestBodyLimitLayer::new(1024 * 1024)) // 1MB
         // 2. Request timeout
         .layer(middleware::from_fn(timeout_middleware))
         // 3. Security headers
@@ -207,8 +254,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Starting Transaction Service"
     );
 
+    // Connect to database with retry logic
+    let pool = db::create_pool(&config).await.map_err(|e| {
+        error!(error = %e, "Failed to create database pool");
+        e
+    })?;
+
+    // Run database migrations
+    db::run_migrations(&pool).await.map_err(|e| {
+        error!(error = %e, "Failed to run database migrations");
+        e
+    })?;
+
+    // Create application state
+    let state = AppState {
+        pool: pool.clone(),
+        config: Arc::new(config.clone()),
+    };
+
     // Build the router with middleware
-    let app = build_router(&config);
+    let app = build_router(state);
 
     // Create the server address
     let addr = SocketAddr::from(([0, 0, 0, 0], config.api_port));
@@ -221,6 +286,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    // Close database pool gracefully
+    info!("Closing database connections...");
+    pool.close().await;
 
     info!("Server shutdown complete");
     Ok(())
