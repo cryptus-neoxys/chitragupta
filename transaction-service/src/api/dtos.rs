@@ -121,5 +121,152 @@ impl PaginationParams {
     }
 }
 
-// TODO: Task 5 - Add Transaction DTOs
+// =============================================================================
+// Transaction DTOs
+// =============================================================================
+
+/// Transaction type for API requests
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TransactionType {
+    /// Add funds to an account
+    Credit,
+    /// Remove funds from an account
+    Debit,
+    /// Move funds between two accounts
+    Transfer,
+}
+
+impl From<TransactionType> for crate::domain::models::TransactionType {
+    fn from(t: TransactionType) -> Self {
+        match t {
+            TransactionType::Credit => crate::domain::models::TransactionType::Credit,
+            TransactionType::Debit => crate::domain::models::TransactionType::Debit,
+            TransactionType::Transfer => crate::domain::models::TransactionType::Transfer,
+        }
+    }
+}
+
+/// Maximum amount allowed (prevents potential overflow issues)
+const MAX_AMOUNT: &str = "999999999999.999999";
+/// Minimum amount (must be positive)
+const MIN_AMOUNT: &str = "0.000001";
+
+/// Request to create a new transaction
+#[derive(Debug, Deserialize, Validate, ToSchema)]
+pub struct CreateTransactionRequest {
+    /// Type of transaction
+    #[serde(rename = "type")]
+    pub transaction_type: TransactionType,
+    
+    /// Transaction amount (positive, max 18 digits with 6 decimal places)
+    #[schema(value_type = f64, example = 100.50, minimum = 0.000001)]
+    pub amount: Decimal,
+    
+    /// Source account ID (required for DEBIT and TRANSFER)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_account_id: Option<Uuid>,
+    
+    /// Destination account ID (required for CREDIT and TRANSFER)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_account_id: Option<Uuid>,
+    
+    /// Optional reference ID for idempotency
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_id: Option<String>,
+}
+
+impl CreateTransactionRequest {
+    /// Validate the transaction request beyond basic field validation
+    pub fn validate_business_rules(&self) -> Result<(), String> {
+        // Validate amount is positive
+        if self.amount <= Decimal::ZERO {
+            return Err("Amount must be positive".to_string());
+        }
+        
+        // Validate amount is within acceptable range
+        let max_amount: Decimal = MAX_AMOUNT.parse().unwrap();
+        let min_amount: Decimal = MIN_AMOUNT.parse().unwrap();
+        
+        if self.amount < min_amount {
+            return Err(format!("Amount must be at least {}", MIN_AMOUNT));
+        }
+        
+        if self.amount > max_amount {
+            return Err(format!("Amount exceeds maximum of {}", MAX_AMOUNT));
+        }
+        
+        // Validate amount precision (max 6 decimal places)
+        let scale = self.amount.scale();
+        if scale > 6 {
+            return Err("Amount cannot have more than 6 decimal places".to_string());
+        }
+        
+        // Validate account IDs based on transaction type
+        match self.transaction_type {
+            TransactionType::Credit => {
+                if self.destination_account_id.is_none() {
+                    return Err("destination_account_id is required for CREDIT transactions".to_string());
+                }
+            }
+            TransactionType::Debit => {
+                if self.source_account_id.is_none() {
+                    return Err("source_account_id is required for DEBIT transactions".to_string());
+                }
+            }
+            TransactionType::Transfer => {
+                if self.source_account_id.is_none() {
+                    return Err("source_account_id is required for TRANSFER transactions".to_string());
+                }
+                if self.destination_account_id.is_none() {
+                    return Err("destination_account_id is required for TRANSFER transactions".to_string());
+                }
+                if self.source_account_id == self.destination_account_id {
+                    return Err("source_account_id and destination_account_id must be different".to_string());
+                }
+            }
+        }
+        
+        Ok(())
+    }
+}
+
+/// Transaction response
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TransactionResponse {
+    /// Unique transaction identifier
+    pub id: Uuid,
+    /// Transaction type
+    #[serde(rename = "type")]
+    pub transaction_type: String,
+    /// Transaction amount
+    #[schema(value_type = f64, example = 100.50)]
+    pub amount: Decimal,
+    /// Source account ID (for DEBIT and TRANSFER)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_account_id: Option<Uuid>,
+    /// Destination account ID (for CREDIT and TRANSFER)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_account_id: Option<Uuid>,
+    /// Reference ID if provided
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_id: Option<String>,
+    /// When the transaction was created
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<crate::domain::models::Transaction> for TransactionResponse {
+    fn from(tx: crate::domain::models::Transaction) -> Self {
+        Self {
+            id: tx.id,
+            transaction_type: tx.transaction_type,
+            amount: tx.amount,
+            source_account_id: tx.source_account_id,
+            destination_account_id: tx.destination_account_id,
+            reference_id: tx.reference_id,
+            created_at: tx.created_at,
+        }
+    }
+}
+
 // TODO: Task 6 - Add Webhook DTOs

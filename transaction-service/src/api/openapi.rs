@@ -76,12 +76,18 @@ pub struct MeResponse {
             crate::api::dtos::AccountResponse,
             crate::api::dtos::CreateAccountRequest,
             crate::api::dtos::PaginationParams,
+            crate::api::dtos::TransactionType,
+            crate::api::dtos::CreateTransactionRequest,
+            crate::api::dtos::TransactionResponse,
         ),
     ),
     paths(
         crate::api::handlers::create_account,
         crate::api::handlers::get_account,
         crate::api::handlers::list_accounts,
+        crate::api::handlers::create_transaction,
+        crate::api::handlers::get_transaction,
+        crate::api::handlers::list_account_transactions,
     ),
     // Security scheme for API key authentication
     security(

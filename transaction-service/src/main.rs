@@ -187,7 +187,10 @@ async fn get_current_business(auth: crate::domain::models::AuthenticatedBusiness
 /// Build the API v1 routes (authenticated)
 fn api_v1_routes() -> Router<AppState> {
     use axum::routing::post;
-    use crate::api::handlers::{create_account, get_account, list_accounts};
+    use crate::api::handlers::{
+        create_account, get_account, list_accounts,
+        create_transaction, get_transaction, list_account_transactions,
+    };
     
     Router::new()
         // Test endpoint to verify auth works
@@ -195,9 +198,10 @@ fn api_v1_routes() -> Router<AppState> {
         // Account routes (Task 4)
         .route("/accounts", get(list_accounts).post(create_account))
         .route("/accounts/{id}", get(get_account))
-        // TODO: Task 5 - Add transaction routes
-        // .route("/transactions", post(create_transaction))
-        // .route("/transactions/{id}", get(get_transaction))
+        // Transaction routes (Task 5)
+        .route("/transactions", post(create_transaction))
+        .route("/transactions/{id}", get(get_transaction))
+        .route("/accounts/{account_id}/transactions", get(list_account_transactions))
         // TODO: Task 6 - Add webhook routes
         // .route("/webhooks", get(list_webhooks).post(create_webhook))
         // .route("/webhooks/{id}", delete(delete_webhook))

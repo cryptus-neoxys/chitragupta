@@ -9,12 +9,18 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 use validator::Validate;
 
 use crate::{
-    api::dtos::{AccountResponse, CreateAccountRequest, PaginatedResponse, PaginationParams},
+    api::dtos::{
+        AccountResponse, CreateAccountRequest, CreateTransactionRequest,
+        PaginatedResponse, PaginationParams, TransactionResponse, TransactionType,
+    },
     domain::models::AuthenticatedBusiness,
+    domain::services::transaction::TransactionService,
+    error::{AppError, AppResult},
     infra::repositories,
     AppState,
 };
@@ -40,9 +46,9 @@ pub async fn create_account(
     auth: AuthenticatedBusiness,
     State(state): State<AppState>,
     Json(req): Json<CreateAccountRequest>,
-) -> impl IntoResponse {
+) -> AppResult<impl IntoResponse> {
     // Validate request
-    if let Err(errors) = req.validate() {
+    req.validate().map_err(|errors| {
         let error_messages: Vec<String> = errors
             .field_errors()
             .iter()
@@ -52,41 +58,39 @@ pub async fn create_account(
                 })
             })
             .collect();
-        
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": {
-                    "code": "VALIDATION_ERROR",
-                    "message": error_messages.join(", "),
-                    "retryable": false
-                }
-            })),
-        )
-            .into_response();
-    }
+        warn!(
+            business_id = %auth.business_id,
+            errors = ?error_messages,
+            "Account creation validation failed"
+        );
+        AppError::Validation(error_messages.join(", "))
+    })?;
 
-    // Create account
-    match repositories::create_account(&state.pool, auth.business_id, &req.name).await {
-        Ok(account) => {
-            let response = AccountResponse::from(account);
-            (StatusCode::CREATED, Json(response)).into_response()
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "Failed to create account");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": {
-                        "code": "INTERNAL_ERROR",
-                        "message": "Failed to create account",
-                        "retryable": true
-                    }
-                })),
-            )
-                .into_response()
-        }
-    }
+    debug!(
+        business_id = %auth.business_id,
+        account_name = %req.name,
+        "Creating new account"
+    );
+
+    let account = repositories::create_account(&state.pool, auth.business_id, &req.name)
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                error = %e,
+                business_id = %auth.business_id,
+                "Failed to create account in database"
+            );
+            AppError::Database(e)
+        })?;
+
+    info!(
+        business_id = %auth.business_id,
+        account_id = %account.id,
+        account_name = %account.name,
+        "Account created successfully"
+    );
+
+    Ok((StatusCode::CREATED, Json(AccountResponse::from(account))))
 }
 
 /// Get an account by ID
@@ -108,38 +112,34 @@ pub async fn get_account(
     auth: AuthenticatedBusiness,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> impl IntoResponse {
-    match repositories::get_account_by_id(&state.pool, id, auth.business_id).await {
-        Ok(Some(account)) => {
-            let response = AccountResponse::from(account);
-            (StatusCode::OK, Json(response)).into_response()
-        }
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": {
-                    "code": "NOT_FOUND",
-                    "message": "Account not found",
-                    "retryable": false
-                }
-            })),
-        )
-            .into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, account_id = %id, "Failed to get account");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": {
-                        "code": "INTERNAL_ERROR",
-                        "message": "Failed to get account",
-                        "retryable": true
-                    }
-                })),
-            )
-                .into_response()
-        }
-    }
+) -> AppResult<impl IntoResponse> {
+    debug!(
+        business_id = %auth.business_id,
+        account_id = %id,
+        "Fetching account"
+    );
+
+    let account = repositories::get_account_by_id(&state.pool, id, auth.business_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                error = %e,
+                business_id = %auth.business_id,
+                account_id = %id,
+                "Database error while fetching account"
+            );
+            AppError::Database(e)
+        })?
+        .ok_or_else(|| {
+            debug!(
+                business_id = %auth.business_id,
+                account_id = %id,
+                "Account not found"
+            );
+            AppError::NotFound(format!("Account {}", id))
+        })?;
+
+    Ok((StatusCode::OK, Json(AccountResponse::from(account))))
 }
 
 /// List accounts with pagination
@@ -161,35 +161,226 @@ pub async fn list_accounts(
     auth: AuthenticatedBusiness,
     State(state): State<AppState>,
     Query(params): Query<PaginationParams>,
-) -> impl IntoResponse {
-    // Parse cursor if provided
+) -> AppResult<impl IntoResponse> {
     let cursor = params.cursor.as_ref().and_then(|c| Uuid::parse_str(c).ok());
     let limit = params.effective_limit();
 
-    match repositories::list_accounts(&state.pool, auth.business_id, limit, cursor).await {
-        Ok((accounts, next_cursor)) => {
-            let account_responses: Vec<AccountResponse> =
-                accounts.into_iter().map(AccountResponse::from).collect();
-            let next_cursor_str = next_cursor.map(|id| id.to_string());
-            let response = PaginatedResponse::new(account_responses, next_cursor_str);
-            (StatusCode::OK, Json(response)).into_response()
-        }
-        Err(e) => {
-            tracing::error!(error = %e, "Failed to list accounts");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": {
-                        "code": "INTERNAL_ERROR",
-                        "message": "Failed to list accounts",
-                        "retryable": true
-                    }
-                })),
-            )
-                .into_response()
-        }
-    }
+    debug!(
+        business_id = %auth.business_id,
+        limit = limit,
+        cursor = ?cursor,
+        "Listing accounts"
+    );
+
+    let (accounts, next_cursor) =
+        repositories::list_accounts(&state.pool, auth.business_id, limit, cursor)
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    error = %e,
+                    business_id = %auth.business_id,
+                    "Database error while listing accounts"
+                );
+                AppError::Database(e)
+            })?;
+
+    let account_responses: Vec<AccountResponse> =
+        accounts.into_iter().map(AccountResponse::from).collect();
+    let next_cursor_str = next_cursor.map(|id| id.to_string());
+
+    debug!(
+        business_id = %auth.business_id,
+        count = account_responses.len(),
+        has_more = next_cursor_str.is_some(),
+        "Accounts listed successfully"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(PaginatedResponse::new(account_responses, next_cursor_str)),
+    ))
 }
 
-// TODO: Task 5 - Add Transaction handlers
+// =============================================================================
+// Transaction Handlers
+// =============================================================================
+
+/// Create a new transaction (credit, debit, or transfer)
+#[utoipa::path(
+    post,
+    path = "/v1/transactions",
+    tag = "transactions",
+    request_body = crate::api::dtos::CreateTransactionRequest,
+    responses(
+        (status = 201, description = "Transaction created successfully", body = crate::api::dtos::TransactionResponse),
+        (status = 400, description = "Invalid request body or validation error", body = crate::api::openapi::ApiError),
+        (status = 401, description = "Missing or invalid API key", body = crate::api::openapi::ApiError),
+        (status = 404, description = "Account not found", body = crate::api::openapi::ApiError),
+        (status = 422, description = "Insufficient funds", body = crate::api::openapi::ApiError),
+    ),
+    security(("api_key" = []))
+)]
+pub async fn create_transaction(
+    auth: AuthenticatedBusiness,
+    State(state): State<AppState>,
+    Json(req): Json<CreateTransactionRequest>,
+) -> AppResult<impl IntoResponse> {
+    // Validate business rules
+    req.validate_business_rules().map_err(|msg| {
+        warn!(
+            business_id = %auth.business_id,
+            error = %msg,
+            "Transaction validation failed"
+        );
+        AppError::Validation(msg)
+    })?;
+
+    info!(
+        business_id = %auth.business_id,
+        transaction_type = ?req.transaction_type,
+        amount = %req.amount,
+        source_account_id = ?req.source_account_id,
+        destination_account_id = ?req.destination_account_id,
+        "Creating transaction"
+    );
+
+    // Dispatch to service based on transaction type
+    let transaction = match req.transaction_type {
+        TransactionType::Credit => {
+            TransactionService::execute_credit(
+                &state.pool,
+                auth.business_id,
+                req.destination_account_id.unwrap(), // Validated above
+                req.amount,
+                req.reference_id,
+            )
+            .await?
+        }
+        TransactionType::Debit => {
+            TransactionService::execute_debit(
+                &state.pool,
+                auth.business_id,
+                req.source_account_id.unwrap(), // Validated above
+                req.amount,
+                req.reference_id,
+            )
+            .await?
+        }
+        TransactionType::Transfer => {
+            TransactionService::execute_transfer(
+                &state.pool,
+                auth.business_id,
+                req.source_account_id.unwrap(),      // Validated above
+                req.destination_account_id.unwrap(), // Validated above
+                req.amount,
+                req.reference_id,
+            )
+            .await?
+        }
+    };
+
+    Ok((StatusCode::CREATED, Json(TransactionResponse::from(transaction))))
+}
+
+/// Get a transaction by ID
+#[utoipa::path(
+    get,
+    path = "/v1/transactions/{id}",
+    tag = "transactions",
+    params(
+        ("id" = Uuid, Path, description = "Transaction ID")
+    ),
+    responses(
+        (status = 200, description = "Transaction found", body = crate::api::dtos::TransactionResponse),
+        (status = 401, description = "Missing or invalid API key", body = crate::api::openapi::ApiError),
+        (status = 404, description = "Transaction not found", body = crate::api::openapi::ApiError),
+    ),
+    security(("api_key" = []))
+)]
+pub async fn get_transaction(
+    auth: AuthenticatedBusiness,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> AppResult<impl IntoResponse> {
+    debug!(
+        business_id = %auth.business_id,
+        transaction_id = %id,
+        "Fetching transaction"
+    );
+
+    let transaction = TransactionService::get_transaction(&state.pool, id, auth.business_id)
+        .await?
+        .ok_or_else(|| {
+            debug!(
+                business_id = %auth.business_id,
+                transaction_id = %id,
+                "Transaction not found"
+            );
+            AppError::NotFound(format!("Transaction {}", id))
+        })?;
+
+    Ok((StatusCode::OK, Json(TransactionResponse::from(transaction))))
+}
+
+/// List transactions for a specific account
+#[utoipa::path(
+    get,
+    path = "/v1/accounts/{account_id}/transactions",
+    tag = "transactions",
+    params(
+        ("account_id" = Uuid, Path, description = "Account ID"),
+        ("limit" = Option<u32>, Query, description = "Maximum number of items to return (1-100, default 20)"),
+        ("cursor" = Option<String>, Query, description = "Cursor for pagination")
+    ),
+    responses(
+        (status = 200, description = "List of transactions", body = inline(PaginatedResponse<crate::api::dtos::TransactionResponse>)),
+        (status = 401, description = "Missing or invalid API key", body = crate::api::openapi::ApiError),
+        (status = 404, description = "Account not found", body = crate::api::openapi::ApiError),
+    ),
+    security(("api_key" = []))
+)]
+pub async fn list_account_transactions(
+    auth: AuthenticatedBusiness,
+    State(state): State<AppState>,
+    Path(account_id): Path<Uuid>,
+    Query(params): Query<PaginationParams>,
+) -> AppResult<impl IntoResponse> {
+    let cursor = params.cursor.as_ref().and_then(|c| Uuid::parse_str(c).ok());
+    let limit = params.effective_limit();
+
+    debug!(
+        business_id = %auth.business_id,
+        account_id = %account_id,
+        limit = limit,
+        cursor = ?cursor,
+        "Listing transactions for account"
+    );
+
+    let (transactions, next_cursor) = TransactionService::list_transactions_for_account(
+        &state.pool,
+        account_id,
+        auth.business_id,
+        limit,
+        cursor,
+    )
+    .await?;
+
+    let transaction_responses: Vec<TransactionResponse> =
+        transactions.into_iter().map(TransactionResponse::from).collect();
+    let next_cursor_str = next_cursor.map(|id| id.to_string());
+
+    debug!(
+        business_id = %auth.business_id,
+        account_id = %account_id,
+        count = transaction_responses.len(),
+        has_more = next_cursor_str.is_some(),
+        "Transactions listed successfully"
+    );
+
+    Ok((
+        StatusCode::OK,
+        Json(PaginatedResponse::new(transaction_responses, next_cursor_str)),
+    ))
+}
+
 // TODO: Task 6 - Add Webhook handlers
